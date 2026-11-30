@@ -1,7 +1,5 @@
 import os
 import re
-import csv
-import io
 import json
 import time
 import html as html_lib
@@ -22,12 +20,12 @@ auction_date = now.strftime("%Y년 %m월 %d일") + " (" + w_day + ")"
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/125.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+        "Mobile/15E148 Safari/604.1"
     ),
-    "Accept": "text/html,application/json,text/csv,*/*;q=0.8",
-    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://m.stock.naver.com/marketindex/home/bond",
 }
 
 
@@ -50,117 +48,67 @@ def format_chg_short(diff_bp):
     return "-", "flat"
 
 
-def fetch_smbs_kr_bonds():
-    """서울외국환중개(smbs.biz) 채권시장 공식 최종호가수익률 (소수점 셋째자리, 해외 IP 개방)"""
-    print("1-1. Fetching SMBS KR Bond Yields (3 decimals)...", flush=True)
+def fetch_naver_mobile_bond_json():
+    """네이버 증권 모바일 Front JSON API (해외 IP 무차단, 소수점 셋째자리 KOFIA 최종호가)"""
+    print("1. Fetching Naver Mobile Bond JSON API...", flush=True)
+    codes = {
+        "kr_1y": "IRR_GOVT01Y",
+        "kr_2y": "IRR_GOVT02Y",
+        "kr_3y": "IRR_GOVT03Y",
+        "kr_5y": "IRR_GOVT05Y",
+        "kr_10y": "IRR_GOVT10Y",
+        "kr_20y": "IRR_GOVT20Y",
+        "kr_30y": "IRR_GOVT30Y",
+        "kr_50y": "IRR_GOVT50Y",
+        "msb_1y": "IRR_MSB01Y",
+        "msb_2y": "IRR_MSB02Y",
+        "corp_aa": "IRR_CORP03Y",
+        "corp_bbb": "IRR_CORP03Y_BBB",
+        "cd_91d": "IRR_CD91",
+        "cp_91d": "IRR_CP91",
+    }
     res = {}
-    try:
-        url = "http://www.smbs.biz/Bond/BondMajor.jsp"
-        r = requests.get(url, headers=HEADERS, timeout=12)
-        text = r.content.decode("euc-kr", errors="ignore")
-        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", text, re.S)
-        name_map = {
-            "국고1년": "kr_1y",
-            "국고2년": "kr_2y",
-            "국고3년": "kr_3y",
-            "국고5년": "kr_5y",
-            "국고10년": "kr_10y",
-            "국고20년": "kr_20y",
-            "국고30년": "kr_30y",
-            "국고50년": "kr_50y",
-            "통안1년": "msb_1y",
-            "통안2년": "msb_2y",
-            "산금1년": "kdb_1y",
-            "회사채3년AA-": "corp_aa",
-            "CD(91)": "cd_91d",
-            "CP(91)": "cp_91d",
-        }
-        for row in rows:
-            tds = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
-            clean = [re.sub(r"<[^>]+>", "", td).strip() for td in tds]
-            if len(clean) >= 3:
-                label = clean[0].replace(" ", "")
-                for k_lbl, k_key in name_map.items():
-                    if k_lbl == label or k_lbl in label:
-                        nums = []
-                        for c in clean[1:]:
-                            m = re.search(r"([0-9]+\.[0-9]{2,3})", c)
-                            if m:
-                                nums.append(float(m.group(1)))
-                        if len(nums) >= 2:
-                            curr, prev = nums[0], nums[1]
-                            diff_bp = round((curr - prev) * 100, 1)
-                            res[k_key] = (curr, diff_bp)
-                        elif len(nums) == 1:
-                            res[k_key] = (nums[0], 0.0)
-    except Exception as e:
-        print("SMBS err:", e, flush=True)
-    print(f"SMBS loaded: {len(res)} items -> {res}", flush=True)
-    return res
+    base = "https://m.stock.naver.com/front-api/marketIndex/prices"
+    for k, reuters_cd in codes.items():
+        try:
+            params = {
+                "category": "bond",
+                "reutersCode": reuters_cd,
+                "page": 1,
+                "pageSize": 5,
+            }
+            r = requests.get(base, params=params, headers=HEADERS, timeout=10)
+            js = r.json()
+            items = js.get("result") or js.get("prices") or []
+            if isinstance(items, dict):
+                items = items.get("prices") or []
+            if len(items) >= 1:
+                curr_s = str(items[0].get("closePrice", "")).replace(",", "")
+                fluc_s = str(items[0].get("fluctuations", "")).replace(",", "")
+                if curr_s:
+                    curr = float(curr_s)
+                    if fluc_s and fluc_s not in ("-", "0", "0.00"):
+                        # 네이버 채권 fluctuations는 %p 단위 (예: 0.055 -> 5.5bp)
+                        diff_bp = round(float(fluc_s) * 100, 1)
+                        # 하락 타입 보정
+                        r_type = str(items[0].get("fluctuationsType", {}).get("code", ""))
+                        if r_type in ("5", "FALL") and diff_bp > 0:
+                            diff_bp = -diff_bp
+                    elif len(items) >= 2:
+                        prev_s = str(items[1].get("closePrice", "")).replace(",", "")
+                        diff_bp = round((curr - float(prev_s)) * 100, 1) if prev_s else 0.0
+                    else:
+                        diff_bp = 0.0
+                    res[k] = (curr, diff_bp)
+        except Exception as e:
+            print(f"Naver JSON {reuters_cd} err:", e, flush=True)
 
-
-def fetch_yna_infomax_kr_bonds():
-    """연합인포맥스/연합뉴스 채권 금리표 피드에서 전일 최종호가수익률(3자리) 보완 수집"""
-    print("1-2. Fetching Yonhap/Infomax Bond Table...", flush=True)
-    res = {}
-    try:
-        q = urllib.parse.quote("국고채권(3년) 국고채권(10년) 통안증권(2년) when:3d")
-        rss_url = f"https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"
-        feed = feedparser.parse(requests.get(rss_url, headers=HEADERS, timeout=10).content)
-        target_labels = {
-            "국고채권(1년)": "kr_1y",
-            "국고채권(2년)": "kr_2y",
-            "국고채권(3년)": "kr_3y",
-            "국고채권(5년)": "kr_5y",
-            "국고채권(10년)": "kr_10y",
-            "국고채권(20년)": "kr_20y",
-            "국고채권(30년)": "kr_30y",
-            "국고채권(50년)": "kr_50y",
-            "통안증권(1년)": "msb_1y",
-            "통안증권(2년)": "msb_2y",
-            "회사채(무보증3년) AA-": "corp_aa",
-            "회사채(무보증3년)AA-": "corp_aa",
-        }
-        for entry in feed.entries[:6]:
-            link = getattr(entry, "link", "")
-            if not link:
-                continue
-            try:
-                art = requests.get(link, headers=HEADERS, timeout=10)
-                txt = art.text
-                for lbl, key in target_labels.items():
-                    if key in res:
-                        continue
-                    pat = (
-                        rf"{re.escape(lbl)}\s*</td>\s*"
-                        r"<td[^>]*>\s*([0-9]+\.[0-9]{3})\s*</td>\s*"
-                        r"<td[^>]*>\s*([0-9]+\.[0-9]{3})\s*</td>\s*"
-                        r"<td[^>]*>\s*([+-]?[0-9]+\.?[0-9]*)\s*</td>"
-                    )
-                    m = re.search(pat, txt, re.S)
-                    if m:
-                        # 오전 기사인 경우 두 번째 열이 전일 최종호가, 마감 기사인 경우 첫 번째 열이 당일 최종호가
-                        today_v = float(m.group(1))
-                        prev_v = float(m.group(2))
-                        chg_v = float(m.group(3))
-                        if "오전" in txt[:3000]:
-                            res[key] = (prev_v, 0.0)
-                        else:
-                            res[key] = (today_v, round(chg_v, 1))
-                if len(res) >= 6:
-                    break
-            except Exception:
-                continue
-    except Exception as e:
-        print("YNA/Infomax err:", e, flush=True)
-    print(f"YNA/Infomax loaded: {len(res)} items -> {res}", flush=True)
+    print(f"Naver Mobile Bond loaded: {len(res)} items -> {res}", flush=True)
     return res
 
 
 def get_kr_all_data():
-    smbs = fetch_smbs_kr_bonds()
-    yna = fetch_yna_infomax_kr_bonds()
-    raw = {**smbs, **yna}
+    raw = fetch_naver_mobile_bond_json()
 
     default_names = {
         "kr_2y": "국고채권 2년 지표물",
@@ -255,9 +203,9 @@ def get_kr_all_data():
     return kr_rates, "\n".join(ktb_html), "\n".join(sp_html), "\n".join(oth_html)
 
 
-def fetch_cnbc_us_yields():
-    """CNBC 글로벌 채권 Quote API에서 미 국채 소수점 셋째자리 실시간/전일종가 수집"""
-    print("2-1. Fetching CNBC US Treasury Yields (3 decimals)...", flush=True)
+def get_us_rates():
+    """CNBC 글로벌 채권 Quote API에서 미 국채 소수점 셋째자리 종가 및 전일비(bp) 수집"""
+    print("2. Fetching CNBC US Treasury Yields (3 decimals)...", flush=True)
     symbols = {
         "us_2y": "US2Y",
         "us_3y": "US3Y",
@@ -265,14 +213,20 @@ def fetch_cnbc_us_yields():
         "us_10y": "US10Y",
         "us_30y": "US30Y",
     }
-    res = {}
+    res_map = {k: ("-", "-", "flat") for k in symbols}
+    web_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        )
+    }
     try:
         sym_str = "|".join(symbols.values())
         url = (
             "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
             f"?symbols={sym_str}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
         )
-        r = requests.get(url, headers=HEADERS, timeout=12).json()
+        r = requests.get(url, headers=web_headers, timeout=12).json()
         quotes = r.get("FormattedQuoteResult", {}).get("FormattedQuote", [])
         rev_map = {v: k for k, v in symbols.items()}
         for q in quotes:
@@ -282,63 +236,17 @@ def fetch_cnbc_us_yields():
                 chg_s = str(q.get("change", "")).replace("%", "").strip()
                 try:
                     yld = float(last_s)
-                    chg_bp = round(float(chg_s) * 100, 1) if chg_s not in ("", "UNCH") else 0.0
-                    res[rev_map[sym]] = (yld, chg_bp)
+                    chg_bp = (
+                        round(float(chg_s) * 100, 1)
+                        if chg_s not in ("", "UNCH", "-")
+                        else 0.0
+                    )
+                    res_map[rev_map[sym]] = format_rate(yld, chg_bp)
                 except ValueError:
                     pass
     except Exception as e:
         print("CNBC US err:", e, flush=True)
-    print(f"CNBC US loaded: {len(res)} items -> {res}", flush=True)
-    return res
-
-
-def fetch_treasury_gov_csv():
-    """미 재무부(Treasury.gov) 공식 일별 Par Yield Curve CSV 피드 (보완용)"""
-    print("2-2. Fetching US Treasury.gov Official CSV...", flush=True)
-    res = {}
-    try:
-        ym = now.strftime("%Y%m")
-        url = (
-            "https://home.treasury.gov/resource-center/data-chart-center/"
-            f"interest-rates/daily-treasury-rates.csv/all/{ym}"
-            f"?type=daily_treasury_yield_curve&field_tdr_date_value_month={ym}&page&_format=csv"
-        )
-        r = requests.get(url, headers=HEADERS, timeout=12)
-        reader = csv.DictReader(io.StringIO(r.text))
-        rows = list(reader)
-        if len(rows) >= 1:
-            col_map = {
-                "us_2y": "2 Yr",
-                "us_3y": "3 Yr",
-                "us_5y": "5 Yr",
-                "us_10y": "10 Yr",
-                "us_30y": "30 Yr",
-            }
-            curr_row = rows[0]
-            prev_row = rows[1] if len(rows) >= 2 else rows[0]
-            for k, col in col_map.items():
-                if col in curr_row and curr_row[col]:
-                    c = float(curr_row[col])
-                    p = float(prev_row[col]) if prev_row.get(col) else c
-                    res[k] = (c, round((c - p) * 100, 1))
-    except Exception as e:
-        print("Treasury.gov CSV err:", e, flush=True)
-    print(f"Treasury.gov loaded: {len(res)} items", flush=True)
-    return res
-
-
-def get_us_rates():
-    cnbc = fetch_cnbc_us_yields()
-    ust = fetch_treasury_gov_csv()
-    merged = {**ust, **cnbc}
-
-    series_keys = ["us_2y", "us_3y", "us_5y", "us_10y", "us_30y"]
-    res_map = {}
-    for k in series_keys:
-        if k in merged:
-            res_map[k] = format_rate(merged[k][0], merged[k][1])
-        else:
-            res_map[k] = ("-", "-", "flat")
+    print(f"CNBC US loaded: {res_map}", flush=True)
     return res_map
 
 
@@ -360,7 +268,7 @@ def fetch_weekly_bond_calendar():
 
     try:
         cal_url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-        r = requests.get(cal_url, headers=HEADERS, timeout=12)
+        r = requests.get(cal_url, timeout=12)
         events = r.json()
         target_ccy = {"USD", "KRW", "EUR", "JPY", "CNY"}
         t_map = {
@@ -417,7 +325,7 @@ def clean_html_text(raw_html):
 def fetch_rss_entries(query, limit=15):
     q = urllib.parse.quote(query)
     url = f"https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"
-    resp = requests.get(url, headers=HEADERS, timeout=12)
+    resp = requests.get(url, timeout=12)
     feed = feedparser.parse(resp.content)
     results = []
     for e in feed.entries[:limit]:
