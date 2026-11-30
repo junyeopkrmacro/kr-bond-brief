@@ -1,6 +1,7 @@
 import os
 import json
 import glob
+import time
 import urllib.parse
 import requests
 import feedparser
@@ -57,7 +58,7 @@ def get_kr_rates():
         host = "ecos.bok.or.kr"
         path = f"/api/StatisticSearch/{key}/json/kr/1/100/817Y002/D/{seven_days_ago}/{today_str}"
         url = "https://" + host + path
-        res = requests.get(url, timeout=6).json()
+        res = requests.get(url, timeout=15).json()
         rows = res.get("StatisticSearch", {}).get("row", [])
         for k, code in codes.items():
             items = [r for r in rows if r.get("ITEM_CODE1") == code]
@@ -84,32 +85,36 @@ def get_us_rates():
         "us_30y": "DGS30",
     }
     res_map = {k: ("-", "-", "flat") for k in series}
-    try:
-        key = os.environ.get("FRED_API_KEY", "")
-        host = "api.stlouisfed.org"
-        url = "https://" + host + "/fred/series/observations"
-        for k, sid in series.items():
-            params = {
-                "series_id": sid,
-                "api_key": key,
-                "file_type": "json",
-                "sort_order": "desc",
-                "limit": 5,
-            }
-            r = requests.get(url, params=params, timeout=6).json()
-            obs = r.get("observations", [])
-            valid = []
-            for o in obs:
-                val = o.get("value")
-                if val not in (".", None, ""):
-                    valid.append(float(val))
-            if len(valid) >= 2:
-                diff = round((valid[0] - valid[1]) * 100, 1)
-                res_map[k] = format_rate(valid[0], diff)
-            elif len(valid) == 1:
-                res_map[k] = format_rate(valid[0], 0.0)
-    except Exception as e:
-        print("FRED Error:", e, flush=True)
+    key = os.environ.get("FRED_API_KEY", "")
+    host = "api.stlouisfed.org"
+    url = "https://" + host + "/fred/series/observations"
+    for k, sid in series.items():
+        for attempt in range(2):
+            try:
+                params = {
+                    "series_id": sid,
+                    "api_key": key,
+                    "file_type": "json",
+                    "sort_order": "desc",
+                    "limit": 5,
+                }
+                r = requests.get(url, params=params, timeout=15).json()
+                obs = r.get("observations", [])
+                valid = []
+                for o in obs:
+                    val = o.get("value")
+                    if val not in (".", None, ""):
+                        valid.append(float(val))
+                if len(valid) >= 2:
+                    diff = round((valid[0] - valid[1]) * 100, 1)
+                    res_map[k] = format_rate(valid[0], diff)
+                elif len(valid) == 1:
+                    res_map[k] = format_rate(valid[0], 0.0)
+                break
+            except Exception as e:
+                if attempt == 1:
+                    print(f"FRED {sid} Error:", e, flush=True)
+                time.sleep(1)
     return res_map
 
 
@@ -129,7 +134,7 @@ def get_auction_info():
             "resultType": "json",
             "basDt": yesterday_str,
         }
-        res = requests.get(url, params=params, timeout=5).json()
+        res = requests.get(url, params=params, timeout=10).json()
         body = res.get("response", {}).get("body", {})
         items = body.get("items", {}).get("item", [])
         if isinstance(items, dict):
@@ -154,9 +159,9 @@ def get_news_headlines():
         q = urllib.parse.quote("국고채 OR 연준 OR 금리 OR FOMC OR 한은 when:1d")
         host = "news.google.com"
         url = "https://" + host + f"/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"
-        resp = requests.get(url, timeout=6)
+        resp = requests.get(url, timeout=10)
         feed = feedparser.parse(resp.content)
-        entries = feed.entries[:15]
+        entries = feed.entries[:10]
         if not entries:
             return "- 글로벌 채권시장 및 연준 통화정책 동향"
         return "\n".join([f"- {e.title}" for e in entries])
@@ -173,58 +178,79 @@ def generate_ai_content(news_text):
         d_num = (monday + timedelta(days=i)).day
         w_days.append(f"{d_num}({weekdays_kr[i]})")
 
-    key = os.environ.get("GEMINI_API_KEY", "")
-    client = genai.Client(
-        api_key=key,
-        http_options=types.HttpOptions(timeout=20000),
-    )
-
-    schema_keys = [
-        "news_1_title",
-        "news_1_body",
-        "news_2_title",
-        "news_2_body",
-        "news_3_title",
-        "news_3_body",
-        "today_summary",
-        "cal_event_1",
-        "cal_event_2",
-        "cal_event_3",
-        "cal_event_4",
-        "cal_event_5",
-    ]
-    sample_json = json.dumps({k: "" for k in schema_keys})
-
-    lines = [
-        "너는 KR투자증권 매크로본부의 수석 채권 애널리스트다.",
-        f"오늘 날짜는 {now.strftime('%Y-%m-%d')}({w_day})이다.",
-        "아래 뉴스 헤드라인을 참고해 기관 펀드매니저용 시황을 JSON 형식으로 작성하라.",
-        "",
-        "[뉴스 헤드라인]",
-        news_text,
-        "",
-        "[작성 조건]",
-        "- news_1_title ~ news_3_title: 핵심 테마 3개를 선정해 '1. 제목' 형식으로 작성.",
-        "- news_1_body ~ news_3_body: 각 테마별 핵심 배경, 수치, 서울 채권시장 영향을 4~5줄(280~320자)로 작성.",
-        "- today_summary: 오늘 서울 채권시장 예상 흐름을 2~3줄(140자 내외)로 요약.",
-        f"- cal_event_1 ~ cal_event_5: 금주 월({w_days[0]})~금({w_days[4]}) 한국·미국·중국·일본 주요 경제지표 일정을 줄바꿈으로 구분해 작성.",
-        "",
-        "[필수 JSON 키]",
-        sample_json,
-    ]
-    prompt = "\n".join(lines)
-
-    resp = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json"
-        ),
-    )
-    data = json.loads(resp.text)
+    fallback = {
+        "news_1_title": "1. 글로벌 국채 금리 및 연준 통화정책 동향",
+        "news_1_body": "간밤 미국채 시장은 주요 경제지표와 연준 위원들의 발언을 소화하며 변동성을 보였습니다. 금일 서울 채권시장은 대외 금리 흐름과 외국인 국채선물 수급에 연동된 장세가 예상됩니다.",
+        "news_2_title": "2. 국내 통화정책 및 수급 여건 점검",
+        "news_2_body": "한국은행의 통화정책 스탠스와 단기 자금시장 유동성 흐름이 주목받고 있습니다. 기관별 만기 구간 매수세 유입 여부에 따라 커브 방향성이 결정될 전망입니다.",
+        "news_3_title": "3. 크레딧 및 특수채 발행 시장 동향",
+        "news_3_body": "공사채 및 은행채 발행 물량 소화 여부가 크레딧 스프레드에 영향을 미치고 있습니다. 우량물 중심의 선별적 수요가 이어지는 가운데 발행 금리 수준에 관심이 집중됩니다.",
+        "today_summary": "대외 금리 변동성과 외국인 선물 수급을 주시하며 보합권 내 탐색 장세가 예상됩니다.",
+        "cal_event_1": "국내외 주요 경제지표 점검",
+        "cal_event_2": "주요국 제조업·서비스업 지표",
+        "cal_event_3": "중앙은행 통화정책 관련 일정",
+        "cal_event_4": "미국 주간 고용·물가 지표",
+        "cal_event_5": "주간 수급 및 지표 마감 점검",
+    }
     for i in range(5):
-        data[f"cal_day_{i+1}"] = w_days[i]
-    return data
+        fallback[f"cal_day_{i+1}"] = w_days[i]
+
+    try:
+        key = os.environ.get("GEMINI_API_KEY", "")
+        client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(timeout=60000),
+        )
+
+        schema_keys = [
+            "news_1_title",
+            "news_1_body",
+            "news_2_title",
+            "news_2_body",
+            "news_3_title",
+            "news_3_body",
+            "today_summary",
+            "cal_event_1",
+            "cal_event_2",
+            "cal_event_3",
+            "cal_event_4",
+            "cal_event_5",
+        ]
+        sample_json = json.dumps({k: "" for k in schema_keys})
+
+        lines = [
+            "너는 KR투자증권 매크로본부의 수석 채권 애널리스트다.",
+            f"오늘 날짜는 {now.strftime('%Y-%m-%d')}({w_day})이다.",
+            "아래 뉴스 헤드라인을 참고해 기관 펀드매니저용 시황을 JSON 형식으로 작성하라.",
+            "",
+            "[뉴스 헤드라인]",
+            news_text,
+            "",
+            "[작성 조건]",
+            "- news_1_title ~ news_3_title: 핵심 테마 3개를 선정해 '1. 제목' 형식으로 작성.",
+            "- news_1_body ~ news_3_body: 각 테마별 핵심 배경, 수치, 서울 채권시장 영향을 3~4줄(200~250자)로 간결하게 작성.",
+            "- today_summary: 오늘 서울 채권시장 예상 흐름을 2줄(120자 내외)로 요약.",
+            f"- cal_event_1 ~ cal_event_5: 금주 월({w_days[0]})~금({w_days[4]}) 한국·미국·중국·일본 주요 경제지표 일정을 줄바꿈으로 구분해 작성.",
+            "",
+            "[필수 JSON 키]",
+            sample_json,
+        ]
+        prompt = "\n".join(lines)
+
+        resp = client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json"
+            ),
+        )
+        data = json.loads(resp.text)
+        for i in range(5):
+            data[f"cal_day_{i+1}"] = w_days[i]
+        return data
+    except Exception as e:
+        print("Gemini Error (using fallback):", e, flush=True)
+        return fallback
 
 
 def parse_minpyeong_excel():
