@@ -72,7 +72,6 @@ def save_today_rates(curr_dict, path="prev_rates.json"):
 
 
 def fetch_cnbc_us_diff_fallback():
-    """첫 실행 시 prev_rates.json이 없을 때만 당일 미국채 전일비(bp) 보완"""
     symbols = {
         "us_2y": "US2Y",
         "us_3y": "US3Y",
@@ -109,26 +108,13 @@ def read_infomax_files():
     rates_raw = {}
     rates_fmt = {}
 
-    # 1) 4101__채권_종합.xlsx 읽기 (한국 채권·통안·크레딧·단기금리 + 경제지표)
     wb1 = openpyxl.load_workbook("4101__채권_종합.xlsx", data_only=True)
     ws1 = wb1["Sheet1"]
 
     kr_row_map = {
-        "kr_2y": 7,
-        "kr_3y": 8,
-        "kr_5y": 9,
-        "kr_10y": 10,
-        "kr_20y": 11,
-        "kr_30y": 12,
-        "msb_91d": 13,
-        "msb_1y": 14,
-        "msb_2y": 15,
-        "msb_3y": 16,
-        "kdb_1y": 17,
-        "corp_aa": 18,
-        "cd_91d": 19,
-        "cp_91d": 20,
-        "call_1d": 22,
+        "kr_2y": 7, "kr_3y": 8, "kr_5y": 9, "kr_10y": 10, "kr_20y": 11, "kr_30y": 12,
+        "msb_91d": 13, "msb_1y": 14, "msb_2y": 15, "msb_3y": 16,
+        "kdb_1y": 17, "corp_aa": 18, "cd_91d": 19, "cp_91d": 20, "call_1d": 22,
     }
 
     for code, r_idx in kr_row_map.items():
@@ -152,7 +138,6 @@ def read_infomax_files():
         rates_raw[code] = (yld, diff_bp)
         rates_fmt[code] = format_rate(yld, diff_bp)
 
-    # 4101 시트 하단 경제지표 발표 일정 추출 (Rows 37~46)
     excel_events = []
     for r_idx in range(37, 47):
         dt_val = ws1.cell(r_idx, 2).value
@@ -161,16 +146,11 @@ def read_infomax_files():
             dt_s = str(dt_val).strip()[:16]
             excel_events.append((dt_s, str(ev_val).strip()))
 
-    # 2) 6543__국가별_금리_및_spread.xlsx 읽기 (미국 국채 2·3·5·10·30년)
     wb2 = openpyxl.load_workbook("6543__국가별_금리_및_spread.xlsx", data_only=True)
     ws2 = wb2["Sheet1"]
 
     us_row_map = {
-        "us_2y": 14,
-        "us_3y": 15,
-        "us_5y": 16,
-        "us_10y": 18,
-        "us_30y": 20,
+        "us_2y": 14, "us_3y": 15, "us_5y": 16, "us_10y": 18, "us_30y": 20,
     }
     us_diff_fallback = {}
     if not any(k in prev_rates for k in us_row_map):
@@ -192,7 +172,6 @@ def read_infomax_files():
 
     save_today_rates(today_to_save)
 
-    # 3) 하단 전일 민평/금리 요약표 생성
     ktb_specs = [
         ("2년", "kr_2y", "국고채 2년 지표물"),
         ("3년", "kr_3y", "국고채 3년 지표물"),
@@ -264,7 +243,6 @@ def fetch_weekly_bond_calendar(excel_events):
     w_days = [f"{(monday + timedelta(days=i)).day}({weekdays_kr[i]})" for i in range(5)]
     cal_map = {d: [] for d in week_dates}
 
-    # 한국 채권시장 정례 입찰 및 지준일
     for i, d_str in enumerate(week_dates):
         dt_obj = monday + timedelta(days=i)
         if dt_obj.weekday() == 0:
@@ -274,13 +252,11 @@ def fetch_weekly_bond_calendar(excel_events):
         if dt_obj.weekday() == 3 and 8 <= dt_obj.day <= 14:
             cal_map[d_str].append("★ 지급준비금 적립 마감일 (지준일)")
 
-    # 4101 엑셀에 포함된 경제지표 일정 병합
     for dt_s, ev_name in excel_events:
         norm_dt = dt_s[:10].replace(".", "-")
         if norm_dt in cal_map and ev_name not in cal_map[norm_dt]:
             cal_map[norm_dt].append(ev_name)
 
-    # 글로벌 주간 경제지표 피드 병합
     try:
         cal_url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
         events = requests.get(cal_url, timeout=10).json()
