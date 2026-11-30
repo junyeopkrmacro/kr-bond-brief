@@ -47,7 +47,7 @@ def format_chg_short(diff_bp):
 
 
 def fetch_naver_marketindex():
-    """네이버 금융 시장지표(해외 IP 개방)에서 한국 금리 일별 종가·전일비 수집"""
+    """네이버 금융 시장지표(EUC-KR 디코딩)에서 한국 금리 수집"""
     print("1-1. Fetching Naver Market Index...", flush=True)
     codes = {
         "ktb_1y": "IRR_GOVT01Y",
@@ -70,7 +70,8 @@ def fetch_naver_marketindex():
         try:
             url = f"{base}?marketindexCd={cd}&page=1"
             r = requests.get(url, headers=HEADERS, timeout=10)
-            nums = re.findall(r"<td>([0-9]+\.[0-9]+)</td>", r.text)
+            html = r.content.decode("euc-kr", errors="ignore")
+            nums = re.findall(r"<td[^>]*>\s*([0-9]+\.[0-9]+)\s*</td>", html)
             if len(nums) >= 2:
                 c, p = float(nums[0]), float(nums[1])
                 res[k] = (c, round((c - p) * 100, 1))
@@ -83,7 +84,7 @@ def fetch_naver_marketindex():
 
 
 def fetch_tradingeconomics_kr():
-    """TradingEconomics 글로벌 서버(해외 IP 차단 없음)에서 한국 국채 수익률 곡선 보완 수집"""
+    """TradingEconomics 글로벌 서버에서 한국 국채 수익률 곡선 수집"""
     print("1-2. Fetching TradingEconomics KR Yields...", flush=True)
     res = {}
     try:
@@ -110,7 +111,6 @@ def fetch_tradingeconomics_kr():
                         if m:
                             nums.append(float(m.group(1)))
                     if len(nums) >= 2:
-                        # nums[0]: 현재 수익률(%), nums[1]: 일간 변동(%p -> bp 변환)
                         res[key] = (nums[0], round(nums[1] * 100, 1))
                     elif len(nums) == 1:
                         res[key] = (nums[0], 0.0)
@@ -123,8 +123,6 @@ def fetch_tradingeconomics_kr():
 def get_kr_all_data():
     naver_data = fetch_naver_marketindex()
     te_data = fetch_tradingeconomics_kr()
-
-    # 네이버 금융 우선, 누락된 만기(예: 2년·20년·30년)는 TradingEconomics로 빈틈없이 채움
     raw = {**te_data, **naver_data}
 
     summary_keys = {
@@ -144,7 +142,6 @@ def get_kr_all_data():
         else:
             kr_rates[out_k] = ("-", "-", "flat")
 
-    # 하단 '전일 민평 요약표 (KR투자증권 버전)'
     ktb_rows_spec = [
         ("1년", "국고채 1년 지표물", "ktb_1y", "12개월"),
         ("2년", "국고채 2년 지표물", "ktb_2y", "24개월"),
@@ -294,7 +291,7 @@ def get_news_and_auction():
 
 
 def generate_ai_content(news_text, auc_text, kr_rates, us_rates):
-    print("4. Calling Gemini with Real-time Search Grounding...", flush=True)
+    print("4. Calling Gemini 3.8 Flash with Search Grounding...", flush=True)
     monday = now - timedelta(days=now.weekday())
     w_days = [f"{(monday + timedelta(days=i)).day}({weekdays_kr[i]})" for i in range(5)]
 
@@ -308,7 +305,10 @@ def generate_ai_content(news_text, auc_text, kr_rates, us_rates):
     )
 
     key = os.environ.get("GEMINI_API_KEY", "")
-    client = genai.Client(api_key=key)
+    client = genai.Client(
+        api_key=key,
+        http_options=types.HttpOptions(timeout=90000),
+    )
 
     schema_keys = [
         "auction_body",
@@ -338,9 +338,9 @@ def generate_ai_content(news_text, auc_text, kr_rates, us_rates):
         "[입찰·발행 뉴스 헤드라인]",
         auc_text,
         "",
-        "[작성 지침 - 반드시 구글 검색 도구로 오늘/간밤 실제 시장 팩트를 검증하여 작성할 것]",
+        "[작성 지침 - 반드시 구글 검색 도구로 실제 시장 팩트를 검증하여 작성할 것]",
         "1. 추상적이거나 교과서적인 일반론을 절대 쓰지 말고, 실제 수치(금리, 경제지표 예상치/발표치, 유가, 환율, 입찰 규모)와 고유명사를 넣어 기관 펀드매니저용 모닝 브리프를 작성하라.",
-        "2. auction_body: 오늘({now.strftime('%Y-%m-%d')}) 예정된 기획재정부 국고채 경쟁입찰, 한국은행 통안증권 입찰, 또는 주요 공사채·은행채·회사채 수요예측/발행 일정을 검색해 구체적 종목·만기·규모를 정리하라.",
+        f"2. auction_body: 오늘({now.strftime('%Y-%m-%d')}) 예정된 기획재정부 국고채 경쟁입찰, 한국은행 통안증권 입찰, 또는 주요 공사채·은행채·회사채 수요예측/발행 일정을 검색해 구체적 종목·만기·규모를 정리하라.",
         "3. news_1_title ~ news_3_title: 간밤 뉴욕 채권시장 및 서울 채권시장의 핵심 재료 3가지를 '1. 구체적 제목' 형식으로 작성하라.",
         "4. news_1_body ~ news_3_body: 각 이슈의 실제 배경, 수치 변화, 서울 채권시장(국채선물 수급 및 수익률곡선)에 미치는 영향을 전문 애널리스트 톤으로 4~5줄(260~320자) 상세히 작성하라.",
         "5. today_summary: 오늘 서울 채권시장의 예상 흐름(강세/약세/보합 및 커브 방향성)을 2~3줄(140자 내외)로 명확히 제시하라.",
@@ -352,7 +352,7 @@ def generate_ai_content(news_text, auc_text, kr_rates, us_rates):
     prompt = "\n".join(lines)
 
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.8-flash",
         contents=prompt,
         config=types.GenerateContentConfig(
             tools=[{"google_search": {}}],
