@@ -71,11 +71,11 @@ def save_today_rates(curr_dict, path="prev_rates.json"):
         json.dump(curr_dict, f, ensure_ascii=False, indent=2)
 
 
-def fetch_cnbc_us_diff_fallback():
+def fetch_cnbc_us_rates():
     symbols = {
         "us_2y": "US2Y", "us_3y": "US3Y", "us_5y": "US5Y", "us_10y": "US10Y", "us_30y": "US30Y",
     }
-    diffs = {}
+    res = {}
     try:
         sym_str = "|".join(symbols.values())
         u1 = "https://quote.cnbc.com/quote-html-webservice/"
@@ -89,105 +89,102 @@ def fetch_cnbc_us_diff_fallback():
         for q in quotes:
             sym = q.get("symbol", "")
             if sym in rev:
+                last_s = str(q.get("last", "")).replace("%", "").strip()
                 chg_s = str(q.get("change", "")).replace("%", "").strip()
-                if chg_s not in ("", "UNCH", "-"):
-                    diffs[rev[sym]] = round(float(chg_s) * 100, 1)
+                yld = float(last_s) if last_s and last_s != "-" else None
+                diff = round(float(chg_s) * 100, 1) if chg_s not in ("", "UNCH", "-") else 0.0
+                if yld is not None:
+                    res[rev[sym]] = (yld, diff)
     except Exception:
         pass
-    return diffs
+    return res
 
 
 def read_infomax_files():
-    print("1. Reading 4101 & 6543 Infomax Excel files...", flush=True)
+    print("1. Reading 채권시장종합.xlsx...", flush=True)
     prev_rates = load_prev_rates()
     today_to_save = {}
     rates_raw = {}
     rates_fmt = {}
 
-    wb1 = openpyxl.load_workbook("4101__채권_종합.xlsx", data_only=True)
-    ws1 = wb1["Sheet1"]
-    ws1_data = wb1["data"] if "data" in wb1.sheetnames else None
+    wb = openpyxl.load_workbook("채권시장종합.xlsx", data_only=True)
+    ws = wb["채권시장종합"]
 
+    # 좌측 한국 최종호가수익률 (Rows 7~17: F열 구분, G열 금리, H열 전일대비bp)
     kr_row_map = {
-        "kr_2y": 7, "kr_3y": 8, "kr_5y": 9, "kr_10y": 10, "kr_20y": 11, "kr_30y": 12,
-        "msb_91d": 13, "msb_1y": 14, "msb_2y": 15, "msb_3y": 16,
-        "kdb_1y": 17, "corp_aa": 18, "cd_91d": 19, "cp_91d": 20, "call_1d": 22,
+        "kr_1y": 7,
+        "kr_2y": 8,
+        "kr_3y": 9,
+        "kr_5y": 10,
+        "kr_10y": 11,
+        "kr_20y": 12,
+        "kr_30y": 13,
+        "kdb_1y": 14,
+        "corp_aa": 15,
+        "cd_91d": 16,
+        "cp_91d": 17,
     }
 
     for code, r_idx in kr_row_map.items():
-        c_val = to_float(ws1.cell(r_idx, 3).value)
-        e_val = to_float(ws1.cell(r_idx, 5).value)
-        f_val = to_float(ws1.cell(r_idx, 6).value)
-        if f_val is None and ws1_data is not None:
-            f_val = to_float(ws1_data.cell(r_idx - 3, 30).value)
-
-        if c_val is not None:
-            yld = c_val
-            if f_val is not None:
-                diff_bp = round((c_val - f_val) * 100, 1)
-            elif e_val is not None and abs(e_val) < 50:
-                diff_bp = round(e_val, 1)
-            elif code in prev_rates and prev_rates[code] is not None:
-                diff_bp = round((c_val - float(prev_rates[code])) * 100, 1)
-            else:
-                diff_bp = 0.0
-        elif f_val is not None:
-            # C열 배열수식 미저장 시 전일 민평(F열)만 표시하고 전일비는 0으로 고정(왜곡 방지)
-            yld = f_val
-            diff_bp = 0.0
-        else:
-            yld = None
-            diff_bp = 0.0
-
-        # 비정상 전일비(±50bp 초과) 방어
+        yld = to_float(ws.cell(r_idx, 7).value)
+        diff = to_float(ws.cell(r_idx, 8).value)
+        diff_bp = round(diff, 1) if diff is not None else 0.0
         if abs(diff_bp) > 50:
             diff_bp = 0.0
-
         if yld is not None:
             today_to_save[code] = round(yld, 4)
-
         rates_raw[code] = (yld, diff_bp)
         rates_fmt[code] = format_rate(yld, diff_bp)
 
-    excel_events = []
-    for r_idx in range(37, 47):
-        dt_val = ws1.cell(r_idx, 2).value
-        ev_val = ws1.cell(r_idx, 4).value
-        if dt_val and ev_val:
-            dt_s = str(dt_val).strip()[:16]
-            excel_events.append((dt_s, str(ev_val).strip()))
+    # 우측 국가별 금리 비교표에서 US10Y 탐색
+    us10_excel = None
+    for r_idx in range(7, 25):
+        ticker = str(ws.cell(r_idx, 13).value or "").strip()
+        if ticker == "US10Y":
+            y_u = to_float(ws.cell(r_idx, 16).value)
+            d_u = to_float(ws.cell(r_idx, 17).value)
+            if y_u is not None:
+                us10_excel = (round(y_u, 3), round(d_u, 1) if d_u is not None else 0.0)
+            break
 
-    wb2 = openpyxl.load_workbook("6543__국가별_금리_및_spread.xlsx", data_only=True)
-    ws2 = wb2["Sheet1"]
+    # 6543 파일이 있으면 병행 읽기, 없으면 CNBC 실시간 테너 보완
+    us_from_6543 = {}
+    if os.path.exists("6543__국가별_금리_및_spread.xlsx"):
+        try:
+            wb2 = openpyxl.load_workbook("6543__국가별_금리_및_spread.xlsx", data_only=True)
+            ws2 = wb2["Sheet1"]
+            for code, r_idx in [("us_2y", 14), ("us_3y", 15), ("us_5y", 16), ("us_10y", 18), ("us_30y", 20)]:
+                y2 = to_float(ws2.cell(r_idx, 4).value)
+                if y2 is not None:
+                    d2 = round((y2 - float(prev_rates[code])) * 100, 1) if code in prev_rates else None
+                    us_from_6543[code] = (y2, d2)
+        except Exception:
+            pass
 
-    us_row_map = {
-        "us_2y": 14, "us_3y": 15, "us_5y": 16, "us_10y": 18, "us_30y": 20,
-    }
-    us_diff_fallback = {}
-    if not any(k in prev_rates for k in us_row_map):
-        us_diff_fallback = fetch_cnbc_us_diff_fallback()
-
-    for code, r_idx in us_row_map.items():
-        yld = to_float(ws2.cell(r_idx, 4).value)
-        if yld is not None:
-            today_to_save[code] = round(yld, 4)
-            if code in prev_rates and prev_rates[code] is not None:
-                diff_bp = round((yld - float(prev_rates[code])) * 100, 1)
-            else:
-                diff_bp = us_diff_fallback.get(code, 0.0)
+    cnbc_us = fetch_cnbc_us_rates()
+    for code in ["us_2y", "us_3y", "us_5y", "us_10y", "us_30y"]:
+        if code == "us_10y" and us10_excel is not None:
+            yld, diff_bp = us10_excel
+        elif code in us_from_6543:
+            yld, d_6543 = us_from_6543[code]
+            diff_bp = d_6543 if d_6543 is not None else cnbc_us.get(code, (None, 0.0))[1]
+        elif code in cnbc_us:
+            yld, diff_bp = cnbc_us[code]
         else:
-            diff_bp = 0.0
+            yld, diff_bp = None, 0.0
 
         if abs(diff_bp) > 50:
             diff_bp = 0.0
-
+        if yld is not None:
+            today_to_save[code] = round(yld, 4)
         rates_raw[code] = (yld, diff_bp)
         rates_fmt[code] = format_rate(yld, diff_bp)
 
     save_today_rates(today_to_save)
 
-    # 국고채 요약표 (4열: 구분 | 종목명 | 민평금리 | 전일비 — 상장잔액 및 인포맥스4101 제거)
+    # 국고채 요약표 (4열: 구분 | 종목명 | 민평금리 | 전일비)
     ktb_specs = [
+        ("1년", "kr_1y", "국고채 1년 지표물"),
         ("2년", "kr_2y", "국고채 2년 지표물"),
         ("3년", "kr_3y", "국고채 3년 지표물"),
         ("5년", "kr_5y", "국고채 5년 지표물"),
@@ -231,13 +228,12 @@ def read_infomax_files():
             f"<div class='spread-val'>{val_s}</div></div>"
         )
 
-    # 통안·크레딧 요약표 (위 국고채 표와 완전히 동일한 4열 규격)
+    # 크레딧·단기자금 요약표 (국고채 표와 동일한 4열 균형 규격)
     oth_specs = [
-        ("통안 1년", "msb_1y", "통안증권 1년물"),
-        ("통안 2년", "msb_2y", "통안증권 2년물"),
         ("산금 1년", "kdb_1y", "산업금융채권 1년물"),
         ("회사채 AA-", "corp_aa", "무보증 회사채 (AA-)"),
         ("CD 91일", "cd_91d", "CD 91일 최종호가"),
+        ("CP 91일", "cp_91d", "CP 91일 최종호가"),
     ]
     oth_rows = []
     for cat, code, label in oth_specs:
@@ -249,10 +245,10 @@ def read_infomax_files():
             f"<td>{y_s}</td><td class='{cls}'>{c_s}</td></tr>"
         )
 
-    return rates_fmt, "\n".join(ktb_rows), "\n".join(sp_cards), "\n".join(oth_rows), excel_events
+    return rates_fmt, "\n".join(ktb_rows), "\n".join(sp_cards), "\n".join(oth_rows)
 
 
-def fetch_weekly_bond_calendar(excel_events):
+def fetch_weekly_bond_calendar():
     print("2. Building Weekly Bond Calendar...", flush=True)
     monday = now - timedelta(days=now.weekday())
     week_dates = [(monday + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(5)]
@@ -267,11 +263,6 @@ def fetch_weekly_bond_calendar(excel_events):
             cal_map[d_str].append("한국은행 통안증권(91일·1년·2년) 정례 입찰")
         if dt_obj.weekday() == 3 and 8 <= dt_obj.day <= 14:
             cal_map[d_str].append("★ 지급준비금 적립 마감일 (지준일)")
-
-    for dt_s, ev_name in excel_events:
-        norm_dt = dt_s[:10].replace(".", "-")
-        if norm_dt in cal_map and ev_name not in cal_map[norm_dt]:
-            cal_map[norm_dt].append(ev_name)
 
     try:
         cal_url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
@@ -355,7 +346,7 @@ def generate_news_and_auction(rates_fmt):
     rate_line = (
         f"미국채 2년 {r_txt('us_2y')}, 10년 {r_txt('us_10y')}, 30년 {r_txt('us_30y')} / "
         f"국고채 2년 {r_txt('kr_2y')}, 3년 {r_txt('kr_3y')}, 10년 {r_txt('kr_10y')}, 30년 {r_txt('kr_30y')}, "
-        f"통안 1년 {r_txt('msb_1y')}, 통안 2년 {r_txt('msb_2y')}, CD 91일 {r_txt('cd_91d')}"
+        f"산금 1년 {r_txt('kdb_1y')}, 회사채 AA- {r_txt('corp_aa')}, CD 91일 {r_txt('cd_91d')}"
     )
 
     def make_fallback():
@@ -369,7 +360,7 @@ def generate_news_and_auction(rates_fmt):
         contexts = [
             f"뉴욕 채권시장에서 미 국채 2년물은 {r_txt('us_2y')}, 10년물은 {r_txt('us_10y')}, 30년물은 {r_txt('us_30y')} 수준을 나타냈습니다.",
             f"국내 채권시장에서 국고채 3년물은 {r_txt('kr_3y')}, 10년물은 {r_txt('kr_10y')}, 30년물은 {r_txt('kr_30y')}에 호가되고 있습니다.",
-            f"크레딧 및 단기자금시장에서는 통안 1년 {r_txt('msb_1y')}, 통안 2년 {r_txt('msb_2y')}, 회사채 AA- {r_txt('corp_aa')}, CD 91일 {r_txt('cd_91d')} 흐름 속에 기관별 만기 수급이 엇갈리고 있습니다.",
+            f"크레딧 및 단기자금시장에서는 산금 1년 {r_txt('kdb_1y')}, 회사채 AA- {r_txt('corp_aa')}, CD 91일 {r_txt('cd_91d')}, CP 91일 {r_txt('cp_91d')} 흐름 속에 기관별 만기 수급이 엇갈리고 있습니다.",
         ]
         for idx in range(3):
             if idx < len(bond_news):
@@ -447,25 +438,22 @@ def generate_news_and_auction(rates_fmt):
 
 
 def build_html():
-    rates_fmt, mp_ktb, mp_sp, mp_oth, excel_events = read_infomax_files()
-    cal_data = fetch_weekly_bond_calendar(excel_events)
+    rates_fmt, mp_ktb, mp_sp, mp_oth = read_infomax_files()
+    cal_data = fetch_weekly_bond_calendar()
     ai_news = generate_news_and_auction(rates_fmt)
 
     print("4. Writing HTML...", flush=True)
     with open("template.html", "r", encoding="utf-8") as f:
         html = f.read()
 
-    # 요약표 열 규격 완전 통일 (상장잔액/만기 열 제거 및 4열 고정 폭 적용)
+    # 요약표 열 규격 완전 통일 (상장잔액/만기 열 제거 + 위아래 표 동일한 4열 고정 비율)
+    html = re.sub(r"<th[^>]*>\s*상장잔액\s*</th>", "", html)
+    html = re.sub(r"<th[^>]*>\s*만기\s*</th>", "", html)
     html = re.sub(
-        r"<th>\s*상장잔액\s*</th>", "", html
-    )
-    html = re.sub(
-        r"<th>\s*만기\s*</th>", "", html
-    )
-    html = html.replace(
-        "<table class='mp-table'>",
-        "<table class='mp-table' style='table-layout:fixed; width:100%;'>"
-        "<colgroup><col style='width:18%'><col style='width:42%'><col style='width:20%'><col style='width:20%'></colgroup>"
+        r"<table([^>]*class=['\"][^'\"]*mp-table[^'\"]*['\"][^>]*)>",
+        r"<table\1 style='table-layout:fixed; width:100%;'>"
+        r"<colgroup><col style='width:20%'><col style='width:40%'><col style='width:20%'><col style='width:20%'></colgroup>",
+        html,
     )
 
     reps = {

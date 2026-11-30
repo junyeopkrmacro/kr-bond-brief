@@ -3,7 +3,7 @@ name: Daily Bond Brief Generator
 on:
   push:
     paths:
-      - '4101__채권_종합.xlsx'
+      - '채권시장종합.xlsx'
       - '6543__국가별_금리_및_spread.xlsx'
       - 'generate_brief.py'
   workflow_dispatch:
