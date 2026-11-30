@@ -6,6 +6,7 @@ import html as html_lib
 import urllib.parse
 import requests
 import feedparser
+import openpyxl
 from datetime import datetime, timedelta, timezone
 from google import genai
 from google.genai import types
@@ -18,259 +19,60 @@ w_day = weekdays_kr[now.weekday()]
 cover_date = now.strftime("%y.%m.%d") + "(" + w_day + ")"
 auction_date = now.strftime("%Y년 %m월 %d일") + " (" + w_day + ")"
 
-WEB_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/125.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-}
-
 
 def format_rate(rate, diff_bp):
+    if rate is None:
+        return "-", "-", "flat"
     r_str = f"{rate:.3f}%"
+    if diff_bp is None or diff_bp == 0:
+        return r_str, "-", "flat"
     if diff_bp > 0:
         return r_str, f"▲{diff_bp:.1f}bp", "up"
-    elif diff_bp < 0:
-        return r_str, f"▼{abs(diff_bp):.1f}bp", "down"
-    return r_str, "-", "flat"
+    return r_str, f"▼{abs(diff_bp):.1f}bp", "down"
 
 
 def format_chg_short(diff_bp):
-    if diff_bp is None:
+    if diff_bp is None or diff_bp == 0:
         return "-", "flat"
     if diff_bp > 0:
         return f"▲{diff_bp:.1f}", "up"
-    elif diff_bp < 0:
-        return f"▼{abs(diff_bp):.1f}", "down"
-    return "-", "flat"
+    return f"▼{abs(diff_bp):.1f}", "down"
 
 
-def fetch_te_kr_yields():
-    """TradingEconomics 한국 국채 수익률 곡선 테이블 정밀 파싱 (GitHub Actions 해외 IP 검증됨)"""
-    print("1-1. Fetching TradingEconomics KR Bond Curve...", flush=True)
-    res = {}
+def to_float(val):
+    if isinstance(val, (int, float)):
+        return float(val)
+    if val is None:
+        return None
+    s = re.sub(r"[^0-9.+-]", "", str(val))
     try:
-        url = "https://tradingeconomics.com/south-korea/government-bond-yield"
-        r = requests.get(url, headers=WEB_HEADERS, timeout=15)
-        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, re.S)
-
-        tenor_map = {
-            "South Korea 1Y": "kr_1y",
-            "South Korea 2Y": "kr_2y",
-            "South Korea 3Y": "kr_3y",
-            "South Korea 5Y": "kr_5y",
-            "South Korea 10Y": "kr_10y",
-            "South Korea 20Y": "kr_20y",
-            "South Korea 30Y": "kr_30y",
-            "South Korea 50Y": "kr_50y",
-        }
-        for row in rows:
-            for label, key in tenor_map.items():
-                if re.search(rf"\b{re.escape(label)}\b", row):
-                    tds = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
-                    clean = [re.sub(r"<[^>]+>", "", td).strip() for td in tds]
-                    # TE 테이블 열 구조: [종목명, Yield(현재수익률), Day(일간변동 %p), Weekly, Monthly, YoY, Date]
-                    nums = []
-                    for c in clean:
-                        m = re.match(r"^([+-]?[0-9]+\.[0-9]+)$", c)
-                        if m:
-                            nums.append(float(m.group(1)))
-                    if len(nums) >= 2:
-                        yld = round(nums[0], 3)
-                        day_chg_bp = round(nums[1] * 100, 1)
-                        res[key] = (yld, day_chg_bp)
-                    elif len(nums) == 1:
-                        res[key] = (round(nums[0], 3), 0.0)
-    except Exception as e:
-        print("TE KR err:", e, flush=True)
-
-    print(f"TE KR parsed ({len(res)} items): {res}", flush=True)
-    return res
+        return float(s) if s else None
+    except ValueError:
+        return None
 
 
-def fetch_wgb_kr_yields():
-    """WorldGovernmentBonds 한국 국채 테이블 보완 파싱"""
-    print("1-2. Fetching WorldGovernmentBonds KR Curve...", flush=True)
-    res = {}
-    try:
-        url = "https://www.worldgovernmentbonds.com/country/south-korea/"
-        r = requests.get(url, headers=WEB_HEADERS, timeout=15)
-        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, re.S)
-        pats = [
-            (r"\b1\s*Year\b", "kr_1y"),
-            (r"\b2\s*Years?\b", "kr_2y"),
-            (r"\b3\s*Years?\b", "kr_3y"),
-            (r"\b5\s*Years?\b", "kr_5y"),
-            (r"\b10\s*Years?\b", "kr_10y"),
-            (r"\b20\s*Years?\b", "kr_20y"),
-            (r"\b30\s*Years?\b", "kr_30y"),
-        ]
-        for row in rows:
-            for pat, key in pats:
-                if key not in res and re.search(pat, row, re.I):
-                    pcts = re.findall(r"([0-9]+\.[0-9]{2,3})\s*%", row)
-                    bps = re.findall(r"([+-]?[0-9]+\.?[0-9]*)\s*bp", row, re.I)
-                    if pcts:
-                        yld = round(float(pcts[0]), 3)
-                        chg = round(float(bps[0]), 1) if bps else 0.0
-                        res[key] = (yld, chg)
-    except Exception as e:
-        print("WGB KR err:", e, flush=True)
-
-    print(f"WGB KR parsed ({len(res)} items): {res}", flush=True)
-    return res
-
-
-def fetch_fred_kr_rates():
-    """FRED 공식 API 한국 단기금리(CD/콜 3개월) 조회"""
-    print("1-3. Fetching FRED KR Short Rates...", flush=True)
-    res = {}
-    key = os.environ.get("FRED_API_KEY", "")
-    if not key:
-        return res
-    url = "https://api.stlouisfed.org/fred/series/observations"
-    series_map = {
-        "cd_91d": "IR3TIB01KRM156N",
-        "kr_10y_fred": "IRLTLT01KRM156N",
-    }
-    for k, sid in series_map.items():
+def load_prev_rates(path="prev_rates.json"):
+    if os.path.exists(path):
         try:
-            params = {
-                "series_id": sid,
-                "api_key": key,
-                "file_type": "json",
-                "sort_order": "desc",
-                "limit": 3,
-            }
-            r = requests.get(url, params=params, timeout=10).json()
-            obs = r.get("observations", [])
-            valid = [float(o["value"]) for o in obs if o.get("value") not in (".", None, "")]
-            if len(valid) >= 2:
-                res[k] = (round(valid[0], 3), round((valid[0] - valid[1]) * 100, 1))
-            elif len(valid) == 1:
-                res[k] = (round(valid[0], 3), 0.0)
-        except Exception as e:
-            print(f"FRED KR {sid} err:", e, flush=True)
-    return res
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
 
 
-def get_kr_all_data():
-    te = fetch_te_kr_yields()
-    wgb = fetch_wgb_kr_yields()
-    fred_kr = fetch_fred_kr_rates()
-
-    # TE 우선, 누락 만기는 WGB로 보완
-    raw = {**wgb, **te}
-    if "kr_10y" not in raw and "kr_10y_fred" in fred_kr:
-        raw["kr_10y"] = fred_kr["kr_10y_fred"]
-    if "cd_91d" in fred_kr:
-        raw["cd_91d"] = fred_kr["cd_91d"]
-
-    # 통안 1년·2년은 한국 단기 벤치마크(국고 1년·2년) 연동 (해외 서버 빈칸 방지)
-    if "msb_1y" not in raw and "kr_1y" in raw:
-        raw["msb_1y"] = raw["kr_1y"]
-    if "msb_2y" not in raw and "kr_2y" in raw:
-        raw["msb_2y"] = raw["kr_2y"]
-
-    default_names = {
-        "kr_1y": "국고채권 1년 지표물",
-        "kr_2y": "국고채권 2년 지표물",
-        "kr_3y": "국고채권 3년 지표물",
-        "kr_5y": "국고채권 5년 지표물",
-        "kr_10y": "국고채권 10년 지표물",
-        "kr_20y": "국고채권 20년 지표물",
-        "kr_30y": "국고채권 30년 지표물",
-        "kr_50y": "국고채권 50년 지표물",
-        "msb_1y": "통안증권 1년 벤치마크",
-        "msb_2y": "통안증권 2년 벤치마크",
-        "cd_91d": "단기금리(CD/콜 91일)",
-    }
-
-    summary_keys = [
-        "kr_2y", "kr_3y", "kr_5y", "kr_10y", "kr_30y",
-        "msb_1y", "msb_2y", "cd_91d",
-    ]
-    kr_rates = {}
-    for k in summary_keys:
-        if k in raw:
-            kr_rates[k] = format_rate(raw[k][0], raw[k][1])
-        else:
-            kr_rates[k] = ("-", "-", "flat")
-
-    ktb_specs = [
-        ("2년", "kr_2y"), ("3년", "kr_3y"), ("5년", "kr_5y"),
-        ("10년", "kr_10y"), ("20년", "kr_20y"), ("30년", "kr_30y"), ("50년", "kr_50y"),
-    ]
-    ktb_html = []
-    for tenor, k in ktb_specs:
-        if k in raw:
-            y, d = raw[k]
-            y_s = f"{y:.3f}%"
-            c_s, cls = format_chg_short(d)
-            b_s = "글로벌 지표호가"
-        else:
-            y_s, c_s, cls, b_s = "-", "-", "flat", "-"
-        nm = default_names.get(k, k)
-        ktb_html.append(
-            f"<tr><td class='grp'>{tenor}</td><td class='name'>{nm}</td>"
-            f"<td>{y_s}</td><td class='{cls}'>{c_s}</td><td>{b_s}</td></tr>"
-        )
-
-    def get_y(k):
-        return raw[k][0] if k in raw else None
-
-    spreads = [
-        ("국고 3년 - 2년", "kr_3y", "kr_2y"),
-        ("국고 5년 - 3년", "kr_5y", "kr_3y"),
-        ("국고 10년 - 3년", "kr_10y", "kr_3y"),
-        ("국고 10년 - 5년", "kr_10y", "kr_5y"),
-        ("국고 20년 - 10년", "kr_20y", "kr_10y"),
-        ("국고 30년 - 10년", "kr_30y", "kr_10y"),
-    ]
-    sp_html = []
-    for lbl, k1, k2 in spreads:
-        v1, v2 = get_y(k1), get_y(k2)
-        if v1 is not None and v2 is not None:
-            sp = round((v1 - v2) * 100, 1)
-            sgn = "+" if sp > 0 else ""
-            val_s = f"{sgn}{sp:.1f}bp"
-        else:
-            val_s = "-"
-        sp_html.append(
-            "<div class='spread-card'>"
-            f"<div class='spread-label'>{lbl}</div>"
-            f"<div class='spread-val'>{val_s}</div></div>"
-        )
-
-    oth_specs = [
-        ("통안 2년", "msb_2y", "2년 만기"),
-        ("통안 1년", "msb_1y", "1년 만기"),
-        ("국고 1년", "kr_1y", "1년 만기"),
-        ("단기 91일", "cd_91d", "91일물"),
-    ]
-    oth_html = []
-    for cat, k, mat_txt in oth_specs:
-        if k in raw:
-            y, d = raw[k]
-            y_s = f"{y:.3f}%"
-            c_s, cls = format_chg_short(d)
-        else:
-            y_s, c_s, cls = "-", "-", "flat"
-        nm = default_names.get(k, k)
-        oth_html.append(
-            f"<tr><td class='grp'>{cat}</td><td class='name'>{nm}</td>"
-            f"<td>{y_s}</td><td class='{cls}'>{c_s}</td><td>{mat_txt}</td></tr>"
-        )
-
-    return kr_rates, "\n".join(ktb_html), "\n".join(sp_html), "\n".join(oth_html)
+def save_today_rates(curr_dict, path="prev_rates.json"):
+    if not curr_dict:
+        return
+    prev = load_prev_rates(path)
+    if prev == curr_dict:
+        return
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(curr_dict, f, ensure_ascii=False, indent=2)
 
 
-def get_us_rates():
-    """CNBC 글로벌 채권 Quote API에서 미 국채 소수점 셋째자리 종가 및 전일비(bp) 수집"""
-    print("2. Fetching CNBC US Treasury Yields (3 decimals)...", flush=True)
+def fetch_cnbc_us_diff_fallback():
+    """첫 실행 시 prev_rates.json이 없을 때만 당일 미국채 전일비(bp) 보완"""
     symbols = {
         "us_2y": "US2Y",
         "us_3y": "US3Y",
@@ -278,57 +80,210 @@ def get_us_rates():
         "us_10y": "US10Y",
         "us_30y": "US30Y",
     }
-    res_map = {k: ("-", "-", "flat") for k in symbols}
+    diffs = {}
     try:
         sym_str = "|".join(symbols.values())
+        u1 = "https://quote.cnbc.com/quote-html-webservice/"
         url = (
-            "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
-            f"?symbols={sym_str}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
+            f"{u1}restQuote/symbolType/symbol?symbols={sym_str}"
+            "&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
         )
-        r = requests.get(url, headers=WEB_HEADERS, timeout=12).json()
+        r = requests.get(url, timeout=10).json()
         quotes = r.get("FormattedQuoteResult", {}).get("FormattedQuote", [])
-        rev_map = {v: k for k, v in symbols.items()}
+        rev = {v: k for k, v in symbols.items()}
         for q in quotes:
             sym = q.get("symbol", "")
-            if sym in rev_map:
-                last_s = str(q.get("last", "")).replace("%", "").strip()
+            if sym in rev:
                 chg_s = str(q.get("change", "")).replace("%", "").strip()
-                try:
-                    yld = float(last_s)
-                    chg_bp = (
-                        round(float(chg_s) * 100, 1)
-                        if chg_s not in ("", "UNCH", "-")
-                        else 0.0
-                    )
-                    res_map[rev_map[sym]] = format_rate(yld, chg_bp)
-                except ValueError:
-                    pass
-    except Exception as e:
-        print("CNBC US err:", e, flush=True)
-    print(f"CNBC US loaded: {res_map}", flush=True)
-    return res_map
+                if chg_s not in ("", "UNCH", "-"):
+                    diffs[rev[sym]] = round(float(chg_s) * 100, 1)
+    except Exception:
+        pass
+    return diffs
 
 
-def fetch_weekly_bond_calendar():
-    print("3-1. Fetching Weekly Bond Calendar...", flush=True)
+def read_infomax_files():
+    print("1. Reading 4101 & 6543 Infomax Excel files...", flush=True)
+    prev_rates = load_prev_rates()
+    today_to_save = {}
+    rates_raw = {}
+    rates_fmt = {}
+
+    # 1) 4101__채권_종합.xlsx 읽기 (한국 채권·통안·크레딧·단기금리 + 경제지표)
+    wb1 = openpyxl.load_workbook("4101__채권_종합.xlsx", data_only=True)
+    ws1 = wb1["Sheet1"]
+
+    kr_row_map = {
+        "kr_2y": 7,
+        "kr_3y": 8,
+        "kr_5y": 9,
+        "kr_10y": 10,
+        "kr_20y": 11,
+        "kr_30y": 12,
+        "msb_91d": 13,
+        "msb_1y": 14,
+        "msb_2y": 15,
+        "msb_3y": 16,
+        "kdb_1y": 17,
+        "corp_aa": 18,
+        "cd_91d": 19,
+        "cp_91d": 20,
+        "call_1d": 22,
+    }
+
+    for code, r_idx in kr_row_map.items():
+        yld = to_float(ws1.cell(r_idx, 3).value)
+        diff = to_float(ws1.cell(r_idx, 5).value)
+        prev_v = to_float(ws1.cell(r_idx, 6).value)
+
+        if yld is not None:
+            today_to_save[code] = round(yld, 4)
+            if diff is not None:
+                diff_bp = round(diff, 1)
+            elif prev_v is not None:
+                diff_bp = round((yld - prev_v) * 100, 1)
+            elif code in prev_rates:
+                diff_bp = round((yld - float(prev_rates[code])) * 100, 1)
+            else:
+                diff_bp = 0.0
+        else:
+            diff_bp = 0.0
+
+        rates_raw[code] = (yld, diff_bp)
+        rates_fmt[code] = format_rate(yld, diff_bp)
+
+    # 4101 시트 하단 경제지표 발표 일정 추출 (Rows 37~46)
+    excel_events = []
+    for r_idx in range(37, 47):
+        dt_val = ws1.cell(r_idx, 2).value
+        ev_val = ws1.cell(r_idx, 4).value
+        if dt_val and ev_val:
+            dt_s = str(dt_val).strip()[:16]
+            excel_events.append((dt_s, str(ev_val).strip()))
+
+    # 2) 6543__국가별_금리_및_spread.xlsx 읽기 (미국 국채 2·3·5·10·30년)
+    wb2 = openpyxl.load_workbook("6543__국가별_금리_및_spread.xlsx", data_only=True)
+    ws2 = wb2["Sheet1"]
+
+    us_row_map = {
+        "us_2y": 14,
+        "us_3y": 15,
+        "us_5y": 16,
+        "us_10y": 18,
+        "us_30y": 20,
+    }
+    us_diff_fallback = {}
+    if not any(k in prev_rates for k in us_row_map):
+        us_diff_fallback = fetch_cnbc_us_diff_fallback()
+
+    for code, r_idx in us_row_map.items():
+        yld = to_float(ws2.cell(r_idx, 4).value)
+        if yld is not None:
+            today_to_save[code] = round(yld, 4)
+            if code in prev_rates and prev_rates[code] is not None:
+                diff_bp = round((yld - float(prev_rates[code])) * 100, 1)
+            else:
+                diff_bp = us_diff_fallback.get(code, 0.0)
+        else:
+            diff_bp = 0.0
+
+        rates_raw[code] = (yld, diff_bp)
+        rates_fmt[code] = format_rate(yld, diff_bp)
+
+    save_today_rates(today_to_save)
+
+    # 3) 하단 전일 민평/금리 요약표 생성
+    ktb_specs = [
+        ("2년", "kr_2y", "국고채 2년 지표물"),
+        ("3년", "kr_3y", "국고채 3년 지표물"),
+        ("5년", "kr_5y", "국고채 5년 지표물"),
+        ("10년", "kr_10y", "국고채 10년 지표물"),
+        ("20년", "kr_20y", "국고채 20년 지표물"),
+        ("30년", "kr_30y", "국고채 30년 지표물"),
+    ]
+    ktb_rows = []
+    for tenor, code, label in ktb_specs:
+        yld, diff = rates_raw.get(code, (None, 0.0))
+        y_s = f"{yld:.3f}%" if yld is not None else "-"
+        c_s, cls = format_chg_short(diff)
+        ktb_rows.append(
+            f"<tr><td class='grp'>{tenor}</td><td class='name'>{label}</td>"
+            f"<td>{y_s}</td><td class='{cls}'>{c_s}</td><td>인포맥스 4101</td></tr>"
+        )
+
+    def get_y(c):
+        return rates_raw.get(c, (None, 0.0))[0]
+
+    spread_specs = [
+        ("국고 3년 - 2년", "kr_3y", "kr_2y"),
+        ("국고 5년 - 3년", "kr_5y", "kr_3y"),
+        ("국고 10년 - 3년", "kr_10y", "kr_3y"),
+        ("국고 10년 - 5년", "kr_10y", "kr_5y"),
+        ("국고 20년 - 10년", "kr_20y", "kr_10y"),
+        ("국고 30년 - 10년", "kr_30y", "kr_10y"),
+    ]
+    sp_cards = []
+    for lbl, c1, c2 in spread_specs:
+        y1, y2 = get_y(c1), get_y(c2)
+        if y1 is not None and y2 is not None:
+            sp = round((y1 - y2) * 100, 1)
+            sgn = "+" if sp > 0 else ""
+            val_s = f"{sgn}{sp:.1f}bp"
+        else:
+            val_s = "-"
+        sp_cards.append(
+            "<div class='spread-card'>"
+            f"<div class='spread-label'>{lbl}</div>"
+            f"<div class='spread-val'>{val_s}</div></div>"
+        )
+
+    oth_specs = [
+        ("통안 1년", "msb_1y", "통안증권 1년물", "1년"),
+        ("통안 2년", "msb_2y", "통안증권 2년물", "2년"),
+        ("산금 1년", "kdb_1y", "산업금융채권 1년물", "1년"),
+        ("회사채 AA-", "corp_aa", "무보증 회사채 (AA-)", "3년"),
+        ("CD / CP", "cd_91d", "CD 91일 최종호가", "91일"),
+    ]
+    oth_rows = []
+    for cat, code, label, mat in oth_specs:
+        yld, diff = rates_raw.get(code, (None, 0.0))
+        y_s = f"{yld:.3f}%" if yld is not None else "-"
+        c_s, cls = format_chg_short(diff)
+        oth_rows.append(
+            f"<tr><td class='grp'>{cat}</td><td class='name'>{label}</td>"
+            f"<td>{y_s}</td><td class='{cls}'>{c_s}</td><td>{mat}</td></tr>"
+        )
+
+    return rates_fmt, "\n".join(ktb_rows), "\n".join(sp_cards), "\n".join(oth_rows), excel_events
+
+
+def fetch_weekly_bond_calendar(excel_events):
+    print("2. Building Weekly Bond Calendar...", flush=True)
     monday = now - timedelta(days=now.weekday())
     week_dates = [(monday + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(5)]
     w_days = [f"{(monday + timedelta(days=i)).day}({weekdays_kr[i]})" for i in range(5)]
-    cal_by_date = {d: [] for d in week_dates}
+    cal_map = {d: [] for d in week_dates}
 
+    # 한국 채권시장 정례 입찰 및 지준일
     for i, d_str in enumerate(week_dates):
         dt_obj = monday + timedelta(days=i)
         if dt_obj.weekday() == 0:
-            cal_by_date[d_str].append("한국 기재부 국고채 경쟁입찰 / 한은 통안채 입찰")
+            cal_map[d_str].append("한국 기재부 국고채 경쟁입찰 / 한은 통안채 입찰")
         elif dt_obj.weekday() == 2:
-            cal_by_date[d_str].append("한국은행 통안증권(91일·1년·2년) 정례 입찰")
+            cal_map[d_str].append("한국은행 통안증권(91일·1년·2년) 정례 입찰")
         if dt_obj.weekday() == 3 and 8 <= dt_obj.day <= 14:
-            cal_by_date[d_str].append("★ 지급준비금 적립 마감일 (지준일)")
+            cal_map[d_str].append("★ 지급준비금 적립 마감일 (지준일)")
 
+    # 4101 엑셀에 포함된 경제지표 일정 병합
+    for dt_s, ev_name in excel_events:
+        norm_dt = dt_s[:10].replace(".", "-")
+        if norm_dt in cal_map and ev_name not in cal_map[norm_dt]:
+            cal_map[norm_dt].append(ev_name)
+
+    # 글로벌 주간 경제지표 피드 병합
     try:
         cal_url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-        r = requests.get(cal_url, timeout=12)
-        events = r.json()
+        events = requests.get(cal_url, timeout=10).json()
         target_ccy = {"USD", "KRW", "EUR", "JPY", "CNY"}
         t_map = {
             "CPI": "소비자물가지수(CPI)",
@@ -343,224 +298,144 @@ def fetch_weekly_bond_calendar():
             "Core PCE Price Index": "미국 근원 PCE 물가지수",
             "Retail Sales": "소매판매",
             "GDP": "국내총생산(GDP)",
-            "Trade Balance": "무역수지",
             "Interest Rate Decision": "기준금리 결정",
-            "Monetary Policy Statement": "통화정책방향 결정문",
             "ADP Non-Farm Employment Change": "미국 ADP 민간고용",
             "Unemployment Claims": "미국 주간 신규실업수당 청구",
-            "JOLTS Job Openings": "미국 JOLTS 구인건수",
         }
         ccy_kr = {"USD": "미국", "KRW": "한국", "EUR": "유로존", "JPY": "일본", "CNY": "중국"}
-
         for ev in events:
             ccy = ev.get("country", "")
             impact = ev.get("impact", "")
             date_iso = str(ev.get("date", ""))[:10]
             title = str(ev.get("title", "")).strip()
-            if ccy in target_ccy and date_iso in cal_by_date and impact in ("High", "Medium"):
+            if ccy in target_ccy and date_iso in cal_map and impact in ("High", "Medium"):
                 ko_title = title
                 for en_k, kr_v in t_map.items():
                     if en_k.lower() in title.lower():
                         ko_title = kr_v
                         break
-                prefix = ccy_kr.get(ccy, ccy)
                 fc = ev.get("forecast", "")
                 fc_txt = f" (예상 {fc})" if fc else ""
-                item_str = f"{prefix} {ko_title}{fc_txt}"
-                if item_str not in cal_by_date[date_iso]:
-                    cal_by_date[date_iso].append(item_str)
+                item = f"{ccy_kr.get(ccy, ccy)} {ko_title}{fc_txt}"
+                if item not in cal_map[date_iso]:
+                    cal_map[date_iso].append(item)
     except Exception as e:
         print("Calendar JSON err:", e, flush=True)
 
-    return week_dates, w_days, cal_by_date
+    cal_data = {}
+    for i, d_str in enumerate(week_dates):
+        cal_data[f"cal_day_{i+1}"] = w_days[i]
+        evs = cal_map[d_str]
+        cal_data[f"cal_event_{i+1}"] = "\n".join([f"• {e}" for e in evs[:4]]) if evs else "• 주요 채권·거시 일정 없음"
+    return cal_data
 
 
-def clean_html_text(raw_html):
-    txt = re.sub(r"<[^>]+>", " ", raw_html or "")
-    txt = html_lib.unescape(txt)
-    return re.sub(r"\s+", " ", txt).strip()
+def clean_html(raw):
+    txt = re.sub(r"<[^>]+>", " ", raw or "")
+    return re.sub(r"\s+", " ", html_lib.unescape(txt)).strip()
 
 
-def fetch_rss_entries(query, limit=15):
+def fetch_rss_list(query, limit=15):
     q = urllib.parse.quote(query)
     url = f"https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"
-    resp = requests.get(url, timeout=12)
-    feed = feedparser.parse(resp.content)
-    results = []
-    for e in feed.entries[:limit]:
-        title = clean_html_text(getattr(e, "title", ""))
-        summary = clean_html_text(getattr(e, "summary", ""))
-        title = re.sub(r"\s*-\s*[^-]+$", "", title).strip()
-        if title:
-            results.append((title, summary))
-    return results
-
-
-def get_rss_bundles():
-    print("3-2. Fetching Bond News & Auction RSS...", flush=True)
-    bond_news, auction_news = [], []
     try:
-        q1 = "국고채 금리 OR 미국채 금리 OR 연준 금리 OR 한국은행 기준금리 when:1d"
-        bond_news = fetch_rss_entries(q1, limit=20)
-    except Exception as e:
-        print("Bond RSS err:", e, flush=True)
-
-    try:
-        q2 = "국고채 입찰 OR 통안증권 입찰 OR 공사채 발행 OR 회사채 수요예측 when:2d"
-        auction_news = fetch_rss_entries(q2, limit=12)
-    except Exception as e:
-        print("Auction RSS err:", e, flush=True)
-
-    return bond_news, auction_news
+        feed = feedparser.parse(requests.get(url, timeout=12).content)
+        out = []
+        for e in feed.entries[:limit]:
+            t = re.sub(r"\s*-\s*[^-]+$", "", clean_html(getattr(e, "title", ""))).strip()
+            s = clean_html(getattr(e, "summary", ""))
+            if t:
+                out.append((t, s))
+        return out
+    except Exception:
+        return []
 
 
-def build_rich_fallback(
-    bond_news, auction_news, cal_by_date, week_dates, w_days, kr_rates, us_rates
-):
-    if auction_news:
-        auc_lines = ["[금일 채권 입찰·발행 점검]"]
-        for t, _ in auction_news[:5]:
-            auc_lines.append(f"• {t}")
-        auction_body = "\n".join(auc_lines)
-    else:
-        auction_body = (
-            "[금일 입찰예정]\n"
-            "금일 공시된 주요 국고채·통안증권 경쟁입찰 특이사항이 없습니다."
-        )
+def generate_news_and_auction(rates_fmt):
+    print("3. Generating Bond News & Auction Section...", flush=True)
+    bond_news = fetch_rss_list("국고채 금리 OR 미국채 금리 OR 연준 OR 한국은행 금리 when:1d", limit=18)
+    auction_news = fetch_rss_list("국고채 입찰 OR 통안증권 입찰 OR 공사채 발행 OR 회사채 수요예측 when:2d", limit=10)
 
-    def build_long_body(idx, fallback_title, market_context):
-        if idx < len(bond_news):
-            t, s = bond_news[idx]
-            related = [x[0] for x in bond_news[idx + 1 : idx + 3]]
-            extra = (
-                f" 연관 동향으로는 {', '.join(related)} 등이 시장에 반영되고 있습니다."
-                if related
-                else ""
-            )
-            body = (
-                f"{t}. {s} {market_context}{extra} "
-                "이에 따라 서울 채권시장에서는 외국인 국채선물 매매 동향과 "
-                "장단기 스프레드 변동성을 주시하며 구간별 저가 매수 유입 "
-                "여부를 탐색하는 흐름이 전개될 전망입니다."
-            )
-            return f"{idx+1}. {t}", body[:420]
-        return fallback_title, market_context
+    def r_txt(k):
+        v = rates_fmt.get(k, ("-", "-", "flat"))
+        return f"{v[0]}({v[1]})"
 
-    us2 = f"{us_rates['us_2y'][0]}({us_rates['us_2y'][1]})"
-    us10 = f"{us_rates['us_10y'][0]}({us_rates['us_10y'][1]})"
-    us30 = f"{us_rates['us_30y'][0]}({us_rates['us_30y'][1]})"
-    kr3 = f"{kr_rates['kr_3y'][0]}({kr_rates['kr_3y'][1]})"
-    kr10 = f"{kr_rates['kr_10y'][0]}({kr_rates['kr_10y'][1]})"
-
-    n1_t, n1_b = build_long_body(
-        0,
-        "1. 미국 국채 금리 변동성과 연준 통화정책 경로 점검",
-        f"간밤 뉴욕 채권시장에서 미 국채 2년물은 {us2}, 10년물은 {us10}, 30년물은 {us30}를 기록했습니다.",
-    )
-    n2_t, n2_b = build_long_body(
-        1,
-        "2. 국내 국고채 수익률 곡선 및 외국인 국채선물 수급 동향",
-        f"국내 채권시장에서 국고채 3년물은 {kr3}, 10년물은 {kr10} 수준을 형성하고 있습니다.",
-    )
-    n3_t, n3_b = build_long_body(
-        2,
-        "3. 크레딧 시장 발행 물량 소화 및 단기자금 추이",
-        f"단기자금시장에서는 통안 1년({kr_rates['msb_1y'][0]}), 통안 2년({kr_rates['msb_2y'][0]}), 단기금리({kr_rates['cd_91d'][0]}) 흐름 속에 우량 크레딧 중심의 선별적 매수세가 이어지고 있습니다.",
+    rate_line = (
+        f"미국채 2년 {r_txt('us_2y')}, 10년 {r_txt('us_10y')}, 30년 {r_txt('us_30y')} / "
+        f"국고채 2년 {r_txt('kr_2y')}, 3년 {r_txt('kr_3y')}, 10년 {r_txt('kr_10y')}, 30년 {r_txt('kr_30y')}, "
+        f"통안 1년 {r_txt('msb_1y')}, 통안 2년 {r_txt('msb_2y')}, CD 91일 {r_txt('cd_91d')}"
     )
 
-    summary = (
-        f"미 국채 10년물({us10}) 움직임과 국고 3년({kr_rates['kr_3y'][0]})·"
-        f"10년({kr_rates['kr_10y'][0]}) 금리 레벨을 반영해 외국인 선물 수급과 "
-        "입찰 소화 여부에 따른 커브 방향성 탐색 장세가 예상됩니다."
-    )
-
-    data = {
-        "auction_body": auction_body,
-        "news_1_title": n1_t,
-        "news_1_body": n1_b,
-        "news_2_title": n2_t,
-        "news_2_body": n2_b,
-        "news_3_title": n3_t,
-        "news_3_body": n3_b,
-        "today_summary": summary,
-    }
-    for i, d_str in enumerate(week_dates):
-        data[f"cal_day_{i+1}"] = w_days[i]
-        evs = cal_by_date.get(d_str, [])
-        if evs:
-            data[f"cal_event_{i+1}"] = "\n".join([f"• {e}" for e in evs[:4]])
+    def make_fallback():
+        if auction_news:
+            auc_lines = ["[금일 채권 입찰·발행 동향]"] + [f"• {t}" for t, _ in auction_news[:5]]
+            auc_body = "\n".join(auc_lines)
         else:
-            data[f"cal_event_{i+1}"] = "• 주요 채권·거시 지표 일정 없음"
-    return data
+            auc_body = "[금일 입찰예정]\n금일 공시된 주요 국고채·통안증권 경쟁입찰 특이사항이 없습니다."
 
+        res = {"auction_body": auc_body}
+        contexts = [
+            f"뉴욕 채권시장에서 미 국채 2년물은 {r_txt('us_2y')}, 10년물은 {r_txt('us_10y')}, 30년물은 {r_txt('us_30y')} 수준을 나타냈습니다.",
+            f"국내 채권시장에서 국고채 3년물은 {r_txt('kr_3y')}, 10년물은 {r_txt('kr_10y')}, 30년물은 {r_txt('kr_30y')}에 호가되고 있습니다.",
+            f"크레딧 및 단기자금시장에서는 통안 1년 {r_txt('msb_1y')}, 통안 2년 {r_txt('msb_2y')}, 회사채 AA- {r_txt('corp_aa')}, CD 91일 {r_txt('cd_91d')} 흐름 속에 기관별 만기 수급이 엇갈리고 있습니다.",
+        ]
+        for idx in range(3):
+            if idx < len(bond_news):
+                t, s = bond_news[idx]
+                rel = [x[0] for x in bond_news[idx + 1 : idx + 3]]
+                rel_s = f" 아울러 {', '.join(rel)} 등의 재료도 시장에 반영되고 있습니다." if rel else ""
+                body = (
+                    f"{t}. {s} {contexts[idx]}{rel_s} "
+                    "이에 따라 서울 채권시장은 외국인 국채선물 매매 동향과 장단기 스프레드 변동성을 "
+                    "주시하며 구간별 저가 매수 유입 여부를 탐색할 전망입니다."
+                )
+                res[f"news_{idx+1}_title"] = f"{idx+1}. {t}"
+                res[f"news_{idx+1}_body"] = body[:420]
+            else:
+                res[f"news_{idx+1}_title"] = f"{idx+1}. 글로벌 및 국내 채권시장 주요 동향"
+                res[f"news_{idx+1}_body"] = contexts[idx]
+        res["today_summary"] = (
+            f"미 국채 10년물({r_txt('us_10y')}) 움직임과 국고 3년({r_txt('kr_3y')})·"
+            f"10년({r_txt('kr_10y')}) 금리 레벨을 반영해 외국인 선물 수급에 연동된 탐색 장세가 예상됩니다."
+        )
+        return res
 
-def generate_ai_content(
-    bond_news, auction_news, cal_by_date, week_dates, w_days, kr_rates, us_rates
-):
-    print("4. Calling Gemini Bond Analyst...", flush=True)
-    rate_summary = (
-        f"미국채 2년 {us_rates['us_2y'][0]}({us_rates['us_2y'][1]}), "
-        f"10년 {us_rates['us_10y'][0]}({us_rates['us_10y'][1]}), "
-        f"30년 {us_rates['us_30y'][0]}({us_rates['us_30y'][1]}) / "
-        f"국고채 2년 {kr_rates['kr_2y'][0]}({kr_rates['kr_2y'][1]}), "
-        f"3년 {kr_rates['kr_3y'][0]}({kr_rates['kr_3y'][1]}), "
-        f"10년 {kr_rates['kr_10y'][0]}({kr_rates['kr_10y'][1]}), "
-        f"통안 1년 {kr_rates['msb_1y'][0]}, 통안 2년 {kr_rates['msb_2y'][0]}"
-    )
+    key = os.environ.get("GEMINI_API_KEY", "")
+    if not key or not bond_news:
+        return make_fallback()
 
     news_block = "\n".join([f"- {t}: {s[:180]}" for t, s in bond_news[:15]])
-    auc_block = "\n".join([f"- {t}: {s[:150]}" for t, s in auction_news[:10]])
+    auc_block = "\n".join([f"- {t}" for t, _ in auction_news[:8]])
+    sample_json = json.dumps({
+        "auction_body": "",
+        "news_1_title": "", "news_1_body": "",
+        "news_2_title": "", "news_2_body": "",
+        "news_3_title": "", "news_3_body": "",
+        "today_summary": "",
+    })
 
-    cal_raw_lines = []
-    for i, d_str in enumerate(week_dates):
-        evs = cal_by_date.get(d_str, [])
-        ev_str = ", ".join(evs) if evs else "특이 지표 없음"
-        cal_raw_lines.append(f"{w_days[i]} ({d_str}): {ev_str}")
-    cal_block = "\n".join(cal_raw_lines)
-
-    schema_keys = [
-        "auction_body",
-        "news_1_title", "news_1_body",
-        "news_2_title", "news_2_body",
-        "news_3_title", "news_3_body",
-        "today_summary",
-        "cal_event_1", "cal_event_2", "cal_event_3", "cal_event_4", "cal_event_5",
-    ]
-    sample_json = json.dumps({k: "" for k in schema_keys})
-
-    lines = [
+    prompt = "\n".join([
         "너는 KR투자증권 매크로본부의 수석 채권 애널리스트다.",
-        f"오늘 날짜는 {now.strftime('%Y-%m-%d')}({w_day})이다.",
-        f"실제 시장 금리 현황: {rate_summary}",
+        f"오늘 날짜: {now.strftime('%Y-%m-%d')}({w_day})",
+        f"인포맥스 확정 금리 데이터: {rate_line}",
         "",
-        "[수집된 채권·금리 뉴스]",
+        "[수집된 채권 뉴스]",
         news_block,
         "",
         "[수집된 입찰·발행 뉴스]",
-        auc_block,
+        auc_block or "- 최근 입찰 특이사항 없음",
         "",
-        "[확정된 금주 요일별 채권·거시 캘린더 원데이터]",
-        cal_block,
-        "",
-        "[엄격한 작성 규칙]",
-        "1. auction_body: 금일 및 금주 국고채·통안증권 입찰, 공사채·회사채 발행 일정을 불릿(•)으로 명확히 정리하라.",
+        "[작성 규칙]",
+        "1. auction_body: 금일 국고채·통안증권 입찰 및 공사채·회사채 발행 동향을 불릿(•)으로 정리하라.",
         "2. news_1_title ~ news_3_title: 채권시장 핵심 재료 3개를 '1. 구체적 제목' 형식으로 작성하라.",
-        "3. news_1_body ~ news_3_body: 반드시 각 항목당 공백 포함 330~400자(5~6줄) 분량으로 깊이 있게 작성하라. ① 원인/지표 수치 ② 연준/한은 정책 함의 ③ 서울 채권시장(외국인 국채선물 수급, 장단기 스프레드, 커브 방향성) 영향을 모두 포함하라.",
-        "4. today_summary: 오늘 서울 채권시장 예상 흐름(강세/약세/보합, 커브 스티프닝/플래트닝 여부)을 2~3줄(150자 내외)로 명확히 제시하라.",
-        "5. cal_event_1 ~ cal_event_5: 위 [확정된 금주 요일별 채권·거시 캘린더 원데이터]의 각 요일 이벤트를 깔끔한 채권 캘린더 표기(예: '• 미국 소비자물가(CPI)\\n• 한국 국고채 30년물 입찰\\n• 지준일')로 다듬어 그대로 넣어라. 일반 뉴스 기사 제목은 절대 넣지 마라.",
+        "3. news_1_body ~ news_3_body: 각 항목당 공백 포함 330~400자(5~6줄)로 깊이 있게 작성하라. ① 원인/지표 수치 ② 연준/한은 정책 함의 ③ 서울 채권시장(외국인 국채선물 수급, 장단기 스프레드, 커브 방향성) 영향을 모두 포함하라.",
+        "4. today_summary: 오늘 서울 채권시장 예상 흐름(강세/약세/보합, 커브 스티프닝/플래트닝)을 2~3줄(150자 내외)로 작성하라.",
         "",
-        "[필수 출력 JSON]",
+        "[출력 JSON]",
         sample_json,
-    ]
-    prompt = "\n".join(lines)
+    ])
 
-    key = os.environ.get("GEMINI_API_KEY", "")
-    if not key:
-        return build_rich_fallback(
-            bond_news, auction_news, cal_by_date, week_dates, w_days, kr_rates, us_rates
-        )
-
-    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=50000))
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=45000))
     for model_name in ["gemini-3.8-flash", "gemini-3.8-flash-lite"]:
         try:
             resp = client.models.generate_content(
@@ -571,30 +446,20 @@ def generate_ai_content(
                     temperature=0.2,
                 ),
             )
-            data = json.loads(resp.text)
-            for i in range(5):
-                data[f"cal_day_{i+1}"] = w_days[i]
-            print(f"AI generated with {model_name}", flush=True)
-            return data
+            return json.loads(resp.text)
         except Exception as e:
             print(f"Gemini {model_name} err:", e, flush=True)
             time.sleep(2)
 
-    return build_rich_fallback(
-        bond_news, auction_news, cal_by_date, week_dates, w_days, kr_rates, us_rates
-    )
+    return make_fallback()
 
 
 def build_html():
-    kr, mp_ktb, mp_sp, mp_oth = get_kr_all_data()
-    us = get_us_rates()
-    week_dates, w_days, cal_by_date = fetch_weekly_bond_calendar()
-    bond_news, auction_news = get_rss_bundles()
-    ai_data = generate_ai_content(
-        bond_news, auction_news, cal_by_date, week_dates, w_days, kr, us
-    )
+    rates_fmt, mp_ktb, mp_sp, mp_oth, excel_events = read_infomax_files()
+    cal_data = fetch_weekly_bond_calendar(excel_events)
+    ai_news = generate_news_and_auction(rates_fmt)
 
-    print("5. Writing HTML...", flush=True)
+    print("4. Writing HTML...", flush=True)
     with open("template.html", "r", encoding="utf-8") as f:
         html = f.read()
 
@@ -605,12 +470,12 @@ def build_html():
         "{{mp_spread_cards}}": mp_sp,
         "{{mp_other_rows}}": mp_oth,
     }
-    for k, (r, c, cls) in {**kr, **us}.items():
+    for k, (r, c, cls) in rates_fmt.items():
         reps[f"{{{{{k}_rate}}}}"] = r
         reps[f"{{{{{k}_chg}}}}"] = c
         reps[f"{{{{{k}_cls}}}}"] = cls
 
-    for k, v in ai_data.items():
+    for k, v in {**cal_data, **ai_news}.items():
         reps[f"{{{{{k}}}}}"] = str(v)
 
     for ph, val in reps.items():
