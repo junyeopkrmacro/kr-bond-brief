@@ -4,6 +4,9 @@ on:
   schedule:
     # 매주 월~금 오전 08:00 KST (UTC 기준 전날 23:00 일~목)
     - cron: '0 23 * * 0-4'
+  push:
+    paths:
+      - 'KiDB민평표_*.xlsx'
   workflow_dispatch:
 
 permissions:
@@ -22,7 +25,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install requests feedparser google-generativeai
+        run: pip install requests feedparser google-genai openpyxl
 
       - name: Run brief generator script
         env:
