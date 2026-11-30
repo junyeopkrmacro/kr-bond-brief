@@ -24,7 +24,7 @@ def format_rate(rate, diff_bp):
     if rate is None:
         return "-", "-", "flat"
     r_str = f"{rate:.3f}%"
-    if diff_bp is None or diff_bp == 0:
+    if diff_bp is None or abs(diff_bp) < 0.05:
         return r_str, "-", "flat"
     if diff_bp > 0:
         return r_str, f"▲{diff_bp:.1f}bp", "up"
@@ -32,7 +32,7 @@ def format_rate(rate, diff_bp):
 
 
 def format_chg_short(diff_bp):
-    if diff_bp is None or diff_bp == 0:
+    if diff_bp is None or abs(diff_bp) < 0.05:
         return "-", "flat"
     if diff_bp > 0:
         return f"▲{diff_bp:.1f}", "up"
@@ -73,11 +73,7 @@ def save_today_rates(curr_dict, path="prev_rates.json"):
 
 def fetch_cnbc_us_diff_fallback():
     symbols = {
-        "us_2y": "US2Y",
-        "us_3y": "US3Y",
-        "us_5y": "US5Y",
-        "us_10y": "US10Y",
-        "us_30y": "US30Y",
+        "us_2y": "US2Y", "us_3y": "US3Y", "us_5y": "US5Y", "us_10y": "US10Y", "us_30y": "US30Y",
     }
     diffs = {}
     try:
@@ -110,6 +106,7 @@ def read_infomax_files():
 
     wb1 = openpyxl.load_workbook("4101__채권_종합.xlsx", data_only=True)
     ws1 = wb1["Sheet1"]
+    ws1_data = wb1["data"] if "data" in wb1.sheetnames else None
 
     kr_row_map = {
         "kr_2y": 7, "kr_3y": 8, "kr_5y": 9, "kr_10y": 10, "kr_20y": 11, "kr_30y": 12,
@@ -118,22 +115,36 @@ def read_infomax_files():
     }
 
     for code, r_idx in kr_row_map.items():
-        yld = to_float(ws1.cell(r_idx, 3).value)
-        diff = to_float(ws1.cell(r_idx, 5).value)
-        prev_v = to_float(ws1.cell(r_idx, 6).value)
+        c_val = to_float(ws1.cell(r_idx, 3).value)
+        e_val = to_float(ws1.cell(r_idx, 5).value)
+        f_val = to_float(ws1.cell(r_idx, 6).value)
+        if f_val is None and ws1_data is not None:
+            f_val = to_float(ws1_data.cell(r_idx - 3, 30).value)
+
+        if c_val is not None:
+            yld = c_val
+            if f_val is not None:
+                diff_bp = round((c_val - f_val) * 100, 1)
+            elif e_val is not None and abs(e_val) < 50:
+                diff_bp = round(e_val, 1)
+            elif code in prev_rates and prev_rates[code] is not None:
+                diff_bp = round((c_val - float(prev_rates[code])) * 100, 1)
+            else:
+                diff_bp = 0.0
+        elif f_val is not None:
+            # C열 배열수식 미저장 시 전일 민평(F열)만 표시하고 전일비는 0으로 고정(왜곡 방지)
+            yld = f_val
+            diff_bp = 0.0
+        else:
+            yld = None
+            diff_bp = 0.0
+
+        # 비정상 전일비(±50bp 초과) 방어
+        if abs(diff_bp) > 50:
+            diff_bp = 0.0
 
         if yld is not None:
             today_to_save[code] = round(yld, 4)
-            if diff is not None:
-                diff_bp = round(diff, 1)
-            elif prev_v is not None:
-                diff_bp = round((yld - prev_v) * 100, 1)
-            elif code in prev_rates:
-                diff_bp = round((yld - float(prev_rates[code])) * 100, 1)
-            else:
-                diff_bp = 0.0
-        else:
-            diff_bp = 0.0
 
         rates_raw[code] = (yld, diff_bp)
         rates_fmt[code] = format_rate(yld, diff_bp)
@@ -167,11 +178,15 @@ def read_infomax_files():
         else:
             diff_bp = 0.0
 
+        if abs(diff_bp) > 50:
+            diff_bp = 0.0
+
         rates_raw[code] = (yld, diff_bp)
         rates_fmt[code] = format_rate(yld, diff_bp)
 
     save_today_rates(today_to_save)
 
+    # 국고채 요약표 (4열: 구분 | 종목명 | 민평금리 | 전일비 — 상장잔액 및 인포맥스4101 제거)
     ktb_specs = [
         ("2년", "kr_2y", "국고채 2년 지표물"),
         ("3년", "kr_3y", "국고채 3년 지표물"),
@@ -187,7 +202,7 @@ def read_infomax_files():
         c_s, cls = format_chg_short(diff)
         ktb_rows.append(
             f"<tr><td class='grp'>{tenor}</td><td class='name'>{label}</td>"
-            f"<td>{y_s}</td><td class='{cls}'>{c_s}</td><td>인포맥스 4101</td></tr>"
+            f"<td>{y_s}</td><td class='{cls}'>{c_s}</td></tr>"
         )
 
     def get_y(c):
@@ -216,21 +231,22 @@ def read_infomax_files():
             f"<div class='spread-val'>{val_s}</div></div>"
         )
 
+    # 통안·크레딧 요약표 (위 국고채 표와 완전히 동일한 4열 규격)
     oth_specs = [
-        ("통안 1년", "msb_1y", "통안증권 1년물", "1년"),
-        ("통안 2년", "msb_2y", "통안증권 2년물", "2년"),
-        ("산금 1년", "kdb_1y", "산업금융채권 1년물", "1년"),
-        ("회사채 AA-", "corp_aa", "무보증 회사채 (AA-)", "3년"),
-        ("CD / CP", "cd_91d", "CD 91일 최종호가", "91일"),
+        ("통안 1년", "msb_1y", "통안증권 1년물"),
+        ("통안 2년", "msb_2y", "통안증권 2년물"),
+        ("산금 1년", "kdb_1y", "산업금융채권 1년물"),
+        ("회사채 AA-", "corp_aa", "무보증 회사채 (AA-)"),
+        ("CD 91일", "cd_91d", "CD 91일 최종호가"),
     ]
     oth_rows = []
-    for cat, code, label, mat in oth_specs:
+    for cat, code, label in oth_specs:
         yld, diff = rates_raw.get(code, (None, 0.0))
         y_s = f"{yld:.3f}%" if yld is not None else "-"
         c_s, cls = format_chg_short(diff)
         oth_rows.append(
             f"<tr><td class='grp'>{cat}</td><td class='name'>{label}</td>"
-            f"<td>{y_s}</td><td class='{cls}'>{c_s}</td><td>{mat}</td></tr>"
+            f"<td>{y_s}</td><td class='{cls}'>{c_s}</td></tr>"
         )
 
     return rates_fmt, "\n".join(ktb_rows), "\n".join(sp_cards), "\n".join(oth_rows), excel_events
@@ -438,6 +454,19 @@ def build_html():
     print("4. Writing HTML...", flush=True)
     with open("template.html", "r", encoding="utf-8") as f:
         html = f.read()
+
+    # 요약표 열 규격 완전 통일 (상장잔액/만기 열 제거 및 4열 고정 폭 적용)
+    html = re.sub(
+        r"<th>\s*상장잔액\s*</th>", "", html
+    )
+    html = re.sub(
+        r"<th>\s*만기\s*</th>", "", html
+    )
+    html = html.replace(
+        "<table class='mp-table'>",
+        "<table class='mp-table' style='table-layout:fixed; width:100%;'>"
+        "<colgroup><col style='width:18%'><col style='width:42%'><col style='width:20%'><col style='width:20%'></colgroup>"
+    )
 
     reps = {
         "{{cover_date}}": cover_date,
