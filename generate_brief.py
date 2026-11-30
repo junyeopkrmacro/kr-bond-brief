@@ -4,7 +4,6 @@ import json
 import time
 import html as html_lib
 import urllib.parse
-import xml.etree.ElementTree as ET
 import requests
 import feedparser
 import openpyxl
@@ -52,90 +51,62 @@ def to_float(val):
         return None
 
 
-def load_prev_rates(path="prev_rates.json"):
+def load_rate_history(path="prev_rates.json"):
+    """날짜별 금리 이력 로드: {"last_date": "20261130", "prev": {...}, "curr": {...}}"""
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+                if "curr" in data and "last_date" in data:
+                    return data
+                # 구버전 flat dict 호환
+                return {"last_date": "", "prev": data, "curr": data}
         except Exception:
             pass
-    return {}
+    return {"last_date": "", "prev": {}, "curr": {}}
 
 
-def save_today_rates(curr_dict, path="prev_rates.json"):
+def save_rate_history(curr_dict, path="prev_rates.json"):
     if not curr_dict:
         return
-    prev = load_prev_rates(path)
-    if prev == curr_dict:
-        return
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(curr_dict, f, ensure_ascii=False, indent=2)
-
-
-def fetch_us_treasury_official():
-    """미 재무부 공식 XML 수익률 곡선 피드 (GitHub Actions에서 100% 접속 보장)"""
-    res = {}
-    ym = now.strftime("%Y%m")
-    url = (
-        "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
-        f"pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month={ym}"
-    )
-    try:
-        resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
-        root = ET.fromstring(resp.content)
-        entries = root.findall(".//{http://www.w3.org/2005/Atom}entry")
-        if not entries:
-            prev_ym = (now.replace(day=1) - timedelta(days=1)).strftime("%Y%m")
-            url2 = (
-                "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
-                f"pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month={prev_ym}"
-            )
-            resp = requests.get(url2, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
-            root = ET.fromstring(resp.content)
-            entries = root.findall(".//{http://www.w3.org/2005/Atom}entry")
-
-        tag_map = {
-            "BC_2YEAR": "us_2y",
-            "BC_3YEAR": "us_3y",
-            "BC_5YEAR": "us_5y",
-            "BC_10YEAR": "us_10y",
-            "BC_30YEAR": "us_30y",
+    hist = load_rate_history(path)
+    last_date = hist.get("last_date", "")
+    if last_date == today_str:
+        # 같은 날 재실행 시 기존 prev 유지, curr만 최신화
+        new_hist = {
+            "last_date": today_str,
+            "prev": hist.get("prev", {}),
+            "curr": curr_dict,
         }
-        rows = []
-        for ent in entries:
-            d_row = {}
-            for elem in ent.iter():
-                local = elem.tag.split("}")[-1]
-                if local in tag_map and elem.text:
-                    try:
-                        d_row[tag_map[local]] = float(elem.text.strip())
-                    except ValueError:
-                        pass
-            if d_row:
-                rows.append(d_row)
+    else:
+        # 새로운 영업일 실행 시 어제 curr를 prev로 승격
+        new_hist = {
+            "last_date": today_str,
+            "prev": hist.get("curr", {}),
+            "curr": curr_dict,
+        }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(new_hist, f, ensure_ascii=False, indent=2)
 
-        if rows:
-            latest = rows[-1]
-            prev = rows[-2] if len(rows) >= 2 else {}
-            for k, yld in latest.items():
-                diff_bp = round((yld - prev[k]) * 100, 1) if k in prev else 0.0
-                res[k] = (yld, diff_bp)
-    except Exception as e:
-        print("US Treasury XML err:", e, flush=True)
-    return res
+
+def get_prev_reference():
+    hist = load_rate_history()
+    if hist.get("last_date") == today_str:
+        return hist.get("prev", {})
+    return hist.get("curr", {})
 
 
 def read_infomax_files():
-    print("1. Reading 채권시장종합.xlsx & 6543...", flush=True)
-    prev_rates = load_prev_rates()
+    print("1. Reading 채권시장종합.xlsx & 6543__국가별_금리_및_spread.xlsx...", flush=True)
+    prev_ref = get_prev_reference()
     today_to_save = {}
     rates_raw = {}
     rates_fmt = {}
 
+    # 1) 한국 채권 전체: 채권시장종합.xlsx
     wb = openpyxl.load_workbook("채권시장종합.xlsx", data_only=True)
     ws = wb["채권시장종합"]
 
-    # 좌측 한국 최종호가수익률 (Rows 7~17: F열 구분, G열 금리, H열 전일대비bp)
     kr_row_map = {
         "kr_1y": 7,
         "kr_2y": 8,
@@ -161,64 +132,37 @@ def read_infomax_files():
         rates_raw[code] = (yld, diff_bp)
         rates_fmt[code] = format_rate(yld, diff_bp)
 
-    # 우측 국가별 금리 비교표에서 US10Y 탐색
-    us10_excel = None
-    for r_idx in range(7, 25):
-        ticker = str(ws.cell(r_idx, 13).value or "").strip()
-        if ticker == "US10Y":
-            y_u = to_float(ws.cell(r_idx, 16).value)
-            d_u = to_float(ws.cell(r_idx, 17).value)
-            if y_u is not None:
-                us10_excel = (round(y_u, 3), round(d_u, 1) if d_u is not None else 0.0)
-            break
+    # 2) 미국 국채 전체 (2Y, 3Y, 5Y, 10Y, 30Y): 6543__국가별_금리_및_spread.xlsx
+    wb2 = openpyxl.load_workbook("6543__국가별_금리_및_spread.xlsx", data_only=True)
+    ws2 = wb2["Sheet1"]
 
-    # 6543__국가별_금리_및_spread.xlsx 읽기 (미국 2Y, 3Y, 5Y, 10Y, 30Y)
-    us_from_6543 = {}
-    if os.path.exists("6543__국가별_금리_및_spread.xlsx"):
-        try:
-            wb2 = openpyxl.load_workbook("6543__국가별_금리_및_spread.xlsx", data_only=True)
-            ws2 = wb2["Sheet1"]
-            for code, r_idx in [("us_2y", 14), ("us_3y", 15), ("us_5y", 16), ("us_10y", 18), ("us_30y", 20)]:
-                y2 = to_float(ws2.cell(r_idx, 4).value)
-                # E열 또는 F열 대비가 있으면 우선 확인
-                d_cell = to_float(ws2.cell(r_idx, 5).value)
-                if y2 is not None:
-                    if d_cell is not None and abs(d_cell) < 50:
-                        d2 = round(d_cell, 1)
-                    elif code in prev_rates and prev_rates[code] is not None:
-                        d2 = round((y2 - float(prev_rates[code])) * 100, 1)
-                    else:
-                        d2 = None
-                    us_from_6543[code] = (y2, d2)
-        except Exception as e:
-            print("6543 read err:", e, flush=True)
+    us_row_map = {
+        "us_2y": 14,
+        "us_3y": 15,
+        "us_5y": 16,
+        "us_10y": 18,
+        "us_30y": 20,
+    }
 
-    ust_official = fetch_us_treasury_official()
-
-    for code in ["us_2y", "us_3y", "us_5y", "us_10y", "us_30y"]:
-        if code in us_from_6543:
-            yld, d_6543 = us_from_6543[code]
-            if d_6543 is not None:
-                diff_bp = d_6543
-            elif code == "us_10y" and us10_excel is not None:
-                diff_bp = us10_excel[1]
+    for code, r_idx in us_row_map.items():
+        yld = to_float(ws2.cell(r_idx, 4).value)
+        if yld is not None:
+            today_to_save[code] = round(yld, 4)
+            if code in prev_ref and prev_ref[code] is not None:
+                diff_bp = round((yld - float(prev_ref[code])) * 100, 1)
             else:
-                diff_bp = ust_official.get(code, (None, 0.0))[1]
-        elif code == "us_10y" and us10_excel is not None:
-            yld, diff_bp = us10_excel
-        elif code in ust_official:
-            yld, diff_bp = ust_official[code]
+                # 첫 기준일에는 전일비 없음(-)
+                diff_bp = 0.0
         else:
-            yld, diff_bp = None, 0.0
+            diff_bp = 0.0
 
         if abs(diff_bp) > 50:
             diff_bp = 0.0
-        if yld is not None:
-            today_to_save[code] = round(yld, 4)
+
         rates_raw[code] = (yld, diff_bp)
         rates_fmt[code] = format_rate(yld, diff_bp)
 
-    save_today_rates(today_to_save)
+    save_rate_history(today_to_save)
 
     # 국고채 요약표 (4열: 구분 | 종목명 | 민평금리 | 전일비)
     ktb_specs = [
@@ -266,7 +210,7 @@ def read_infomax_files():
             f"<div class='spread-val'>{val_s}</div></div>"
         )
 
-    # 통안 1년·2년 삭제 -> 산금 1년 · 회사채 AA- · CD 91일 · CP 91일 (동일 4열 규격)
+    # 크레딧·단기자금 요약표 (통안 1Y/2Y 제외, 국고채 표와 완전 동일한 4열 규격)
     oth_specs = [
         ("산금 1년", "kdb_1y", "산업금융채권 1년물"),
         ("회사채 AA-", "corp_aa", "무보증 회사채 (AA-)"),
@@ -475,6 +419,38 @@ def generate_news_and_auction(rates_fmt):
     return make_fallback()
 
 
+def normalize_summary_tables(html):
+    """요약표(mp_ktb_rows, mp_other_rows 포함 테이블)의 헤더와 열 너비를 4열로 강제 통일"""
+    # 헤더 불필요한 5번째 열(상장잔액, 만기, 비고 등) 제거
+    html = re.sub(r"<th[^>]*>\s*(?:상장잔액|만기|비고|출처)\s*</th>", "", html)
+    # 제목 우측 단위 문구 정리
+    html = html.replace("단위: %, bp, 억원", "단위: %, bp")
+
+    def fix_table(match):
+        tbl_html = match.group(0)
+        if "{{mp_ktb_rows}}" not in tbl_html and "{{mp_other_rows}}" not in tbl_html:
+            return tbl_html
+        # 기존 colgroup 제거 후 4열 고정 colgroup 삽입
+        tbl_html = re.sub(r"<colgroup>.*?</colgroup>", "", tbl_html, flags=re.DOTALL)
+        colgroup = (
+            "<colgroup>"
+            "<col style='width:20%'>"
+            "<col style='width:40%'>"
+            "<col style='width:20%'>"
+            "<col style='width:20%'>"
+            "</colgroup>"
+        )
+        tbl_html = re.sub(
+            r"<table([^>]*)>",
+            r"<table\1 style='table-layout:fixed; width:100%; border-collapse:collapse;'>" + colgroup,
+            tbl_html,
+            count=1,
+        )
+        return tbl_html
+
+    return re.sub(r"<table\b[^>]*>.*?</table>", fix_table, html, flags=re.DOTALL)
+
+
 def build_html():
     rates_fmt, mp_ktb, mp_sp, mp_oth = read_infomax_files()
     cal_data = fetch_weekly_bond_calendar()
@@ -484,15 +460,7 @@ def build_html():
     with open("template.html", "r", encoding="utf-8") as f:
         html = f.read()
 
-    # 요약표 열 규격 완전 통일 (상장잔액/만기 열 제거 + 위아래 표 동일한 4열 고정 비율)
-    html = re.sub(r"<th[^>]*>\s*상장잔액\s*</th>", "", html)
-    html = re.sub(r"<th[^>]*>\s*만기\s*</th>", "", html)
-    html = re.sub(
-        r"<table([^>]*class=['\"][^'\"]*mp-table[^'\"]*['\"][^>]*)>",
-        r"<table\1 style='table-layout:fixed; width:100%;'>"
-        r"<colgroup><col style='width:20%'><col style='width:40%'><col style='width:20%'><col style='width:20%'></colgroup>",
-        html,
-    )
+    html = normalize_summary_tables(html)
 
     reps = {
         "{{cover_date}}": cover_date,
