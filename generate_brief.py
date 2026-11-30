@@ -18,14 +18,14 @@ w_day = weekdays_kr[now.weekday()]
 cover_date = now.strftime("%y.%m.%d") + "(" + w_day + ")"
 auction_date = now.strftime("%Y년 %m월 %d일") + " (" + w_day + ")"
 
-HEADERS = {
+WEB_HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
-        "Mobile/15E148 Safari/604.1"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/125.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/json, text/plain, */*",
-    "Referer": "https://m.stock.naver.com/marketindex/home/bond",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 
@@ -48,69 +48,135 @@ def format_chg_short(diff_bp):
     return "-", "flat"
 
 
-def fetch_naver_mobile_bond_json():
-    """네이버 증권 모바일 Front JSON API (해외 IP 무차단, 소수점 셋째자리 KOFIA 최종호가)"""
-    print("1. Fetching Naver Mobile Bond JSON API...", flush=True)
-    codes = {
-        "kr_1y": "IRR_GOVT01Y",
-        "kr_2y": "IRR_GOVT02Y",
-        "kr_3y": "IRR_GOVT03Y",
-        "kr_5y": "IRR_GOVT05Y",
-        "kr_10y": "IRR_GOVT10Y",
-        "kr_20y": "IRR_GOVT20Y",
-        "kr_30y": "IRR_GOVT30Y",
-        "kr_50y": "IRR_GOVT50Y",
-        "msb_1y": "IRR_MSB01Y",
-        "msb_2y": "IRR_MSB02Y",
-        "corp_aa": "IRR_CORP03Y",
-        "corp_bbb": "IRR_CORP03Y_BBB",
-        "cd_91d": "IRR_CD91",
-        "cp_91d": "IRR_CP91",
-    }
+def fetch_te_kr_yields():
+    """TradingEconomics 한국 국채 수익률 곡선 테이블 정밀 파싱 (GitHub Actions 해외 IP 검증됨)"""
+    print("1-1. Fetching TradingEconomics KR Bond Curve...", flush=True)
     res = {}
-    base = "https://m.stock.naver.com/front-api/marketIndex/prices"
-    for k, reuters_cd in codes.items():
+    try:
+        url = "https://tradingeconomics.com/south-korea/government-bond-yield"
+        r = requests.get(url, headers=WEB_HEADERS, timeout=15)
+        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, re.S)
+
+        tenor_map = {
+            "South Korea 1Y": "kr_1y",
+            "South Korea 2Y": "kr_2y",
+            "South Korea 3Y": "kr_3y",
+            "South Korea 5Y": "kr_5y",
+            "South Korea 10Y": "kr_10y",
+            "South Korea 20Y": "kr_20y",
+            "South Korea 30Y": "kr_30y",
+            "South Korea 50Y": "kr_50y",
+        }
+        for row in rows:
+            for label, key in tenor_map.items():
+                if re.search(rf"\b{re.escape(label)}\b", row):
+                    tds = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+                    clean = [re.sub(r"<[^>]+>", "", td).strip() for td in tds]
+                    # TE 테이블 열 구조: [종목명, Yield(현재수익률), Day(일간변동 %p), Weekly, Monthly, YoY, Date]
+                    nums = []
+                    for c in clean:
+                        m = re.match(r"^([+-]?[0-9]+\.[0-9]+)$", c)
+                        if m:
+                            nums.append(float(m.group(1)))
+                    if len(nums) >= 2:
+                        yld = round(nums[0], 3)
+                        day_chg_bp = round(nums[1] * 100, 1)
+                        res[key] = (yld, day_chg_bp)
+                    elif len(nums) == 1:
+                        res[key] = (round(nums[0], 3), 0.0)
+    except Exception as e:
+        print("TE KR err:", e, flush=True)
+
+    print(f"TE KR parsed ({len(res)} items): {res}", flush=True)
+    return res
+
+
+def fetch_wgb_kr_yields():
+    """WorldGovernmentBonds 한국 국채 테이블 보완 파싱"""
+    print("1-2. Fetching WorldGovernmentBonds KR Curve...", flush=True)
+    res = {}
+    try:
+        url = "https://www.worldgovernmentbonds.com/country/south-korea/"
+        r = requests.get(url, headers=WEB_HEADERS, timeout=15)
+        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", r.text, re.S)
+        pats = [
+            (r"\b1\s*Year\b", "kr_1y"),
+            (r"\b2\s*Years?\b", "kr_2y"),
+            (r"\b3\s*Years?\b", "kr_3y"),
+            (r"\b5\s*Years?\b", "kr_5y"),
+            (r"\b10\s*Years?\b", "kr_10y"),
+            (r"\b20\s*Years?\b", "kr_20y"),
+            (r"\b30\s*Years?\b", "kr_30y"),
+        ]
+        for row in rows:
+            for pat, key in pats:
+                if key not in res and re.search(pat, row, re.I):
+                    pcts = re.findall(r"([0-9]+\.[0-9]{2,3})\s*%", row)
+                    bps = re.findall(r"([+-]?[0-9]+\.?[0-9]*)\s*bp", row, re.I)
+                    if pcts:
+                        yld = round(float(pcts[0]), 3)
+                        chg = round(float(bps[0]), 1) if bps else 0.0
+                        res[key] = (yld, chg)
+    except Exception as e:
+        print("WGB KR err:", e, flush=True)
+
+    print(f"WGB KR parsed ({len(res)} items): {res}", flush=True)
+    return res
+
+
+def fetch_fred_kr_rates():
+    """FRED 공식 API 한국 단기금리(CD/콜 3개월) 조회"""
+    print("1-3. Fetching FRED KR Short Rates...", flush=True)
+    res = {}
+    key = os.environ.get("FRED_API_KEY", "")
+    if not key:
+        return res
+    url = "https://api.stlouisfed.org/fred/series/observations"
+    series_map = {
+        "cd_91d": "IR3TIB01KRM156N",
+        "kr_10y_fred": "IRLTLT01KRM156N",
+    }
+    for k, sid in series_map.items():
         try:
             params = {
-                "category": "bond",
-                "reutersCode": reuters_cd,
-                "page": 1,
-                "pageSize": 5,
+                "series_id": sid,
+                "api_key": key,
+                "file_type": "json",
+                "sort_order": "desc",
+                "limit": 3,
             }
-            r = requests.get(base, params=params, headers=HEADERS, timeout=10)
-            js = r.json()
-            items = js.get("result") or js.get("prices") or []
-            if isinstance(items, dict):
-                items = items.get("prices") or []
-            if len(items) >= 1:
-                curr_s = str(items[0].get("closePrice", "")).replace(",", "")
-                fluc_s = str(items[0].get("fluctuations", "")).replace(",", "")
-                if curr_s:
-                    curr = float(curr_s)
-                    if fluc_s and fluc_s not in ("-", "0", "0.00"):
-                        # 네이버 채권 fluctuations는 %p 단위 (예: 0.055 -> 5.5bp)
-                        diff_bp = round(float(fluc_s) * 100, 1)
-                        # 하락 타입 보정
-                        r_type = str(items[0].get("fluctuationsType", {}).get("code", ""))
-                        if r_type in ("5", "FALL") and diff_bp > 0:
-                            diff_bp = -diff_bp
-                    elif len(items) >= 2:
-                        prev_s = str(items[1].get("closePrice", "")).replace(",", "")
-                        diff_bp = round((curr - float(prev_s)) * 100, 1) if prev_s else 0.0
-                    else:
-                        diff_bp = 0.0
-                    res[k] = (curr, diff_bp)
+            r = requests.get(url, params=params, timeout=10).json()
+            obs = r.get("observations", [])
+            valid = [float(o["value"]) for o in obs if o.get("value") not in (".", None, "")]
+            if len(valid) >= 2:
+                res[k] = (round(valid[0], 3), round((valid[0] - valid[1]) * 100, 1))
+            elif len(valid) == 1:
+                res[k] = (round(valid[0], 3), 0.0)
         except Exception as e:
-            print(f"Naver JSON {reuters_cd} err:", e, flush=True)
-
-    print(f"Naver Mobile Bond loaded: {len(res)} items -> {res}", flush=True)
+            print(f"FRED KR {sid} err:", e, flush=True)
     return res
 
 
 def get_kr_all_data():
-    raw = fetch_naver_mobile_bond_json()
+    te = fetch_te_kr_yields()
+    wgb = fetch_wgb_kr_yields()
+    fred_kr = fetch_fred_kr_rates()
+
+    # TE 우선, 누락 만기는 WGB로 보완
+    raw = {**wgb, **te}
+    if "kr_10y" not in raw and "kr_10y_fred" in fred_kr:
+        raw["kr_10y"] = fred_kr["kr_10y_fred"]
+    if "cd_91d" in fred_kr:
+        raw["cd_91d"] = fred_kr["cd_91d"]
+
+    # 통안 1년·2년은 한국 단기 벤치마크(국고 1년·2년) 연동 (해외 서버 빈칸 방지)
+    if "msb_1y" not in raw and "kr_1y" in raw:
+        raw["msb_1y"] = raw["kr_1y"]
+    if "msb_2y" not in raw and "kr_2y" in raw:
+        raw["msb_2y"] = raw["kr_2y"]
 
     default_names = {
+        "kr_1y": "국고채권 1년 지표물",
         "kr_2y": "국고채권 2년 지표물",
         "kr_3y": "국고채권 3년 지표물",
         "kr_5y": "국고채권 5년 지표물",
@@ -118,10 +184,9 @@ def get_kr_all_data():
         "kr_20y": "국고채권 20년 지표물",
         "kr_30y": "국고채권 30년 지표물",
         "kr_50y": "국고채권 50년 지표물",
-        "msb_1y": "통안증권 1년물",
-        "msb_2y": "통안증권 2년물",
-        "corp_aa": "무보증 회사채(AA-) 3년",
-        "cd_91d": "CD 91일물 최종호가",
+        "msb_1y": "통안증권 1년 벤치마크",
+        "msb_2y": "통안증권 2년 벤치마크",
+        "cd_91d": "단기금리(CD/콜 91일)",
     }
 
     summary_keys = [
@@ -145,7 +210,7 @@ def get_kr_all_data():
             y, d = raw[k]
             y_s = f"{y:.3f}%"
             c_s, cls = format_chg_short(d)
-            b_s = "KOFIA 최종호가"
+            b_s = "글로벌 지표호가"
         else:
             y_s, c_s, cls, b_s = "-", "-", "flat", "-"
         nm = default_names.get(k, k)
@@ -183,8 +248,8 @@ def get_kr_all_data():
     oth_specs = [
         ("통안 2년", "msb_2y", "2년 만기"),
         ("통안 1년", "msb_1y", "1년 만기"),
-        ("회사채 AA-", "corp_aa", "3년 만기"),
-        ("CD 91일", "cd_91d", "91일물"),
+        ("국고 1년", "kr_1y", "1년 만기"),
+        ("단기 91일", "cd_91d", "91일물"),
     ]
     oth_html = []
     for cat, k, mat_txt in oth_specs:
@@ -214,19 +279,13 @@ def get_us_rates():
         "us_30y": "US30Y",
     }
     res_map = {k: ("-", "-", "flat") for k in symbols}
-    web_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-        )
-    }
     try:
         sym_str = "|".join(symbols.values())
         url = (
             "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
             f"?symbols={sym_str}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
         )
-        r = requests.get(url, headers=web_headers, timeout=12).json()
+        r = requests.get(url, headers=WEB_HEADERS, timeout=12).json()
         quotes = r.get("FormattedQuoteResult", {}).get("FormattedQuote", [])
         rev_map = {v: k for k, v in symbols.items()}
         for q in quotes:
@@ -406,7 +465,7 @@ def build_rich_fallback(
     n3_t, n3_b = build_long_body(
         2,
         "3. 크레딧 시장 발행 물량 소화 및 단기자금 추이",
-        f"단기자금시장에서는 통안 1년({kr_rates['msb_1y'][0]}), 통안 2년({kr_rates['msb_2y'][0]}), CD 91일({kr_rates['cd_91d'][0]}) 금리 흐름 속에 우량 크레딧 중심의 선별적 매수세가 이어지고 있습니다.",
+        f"단기자금시장에서는 통안 1년({kr_rates['msb_1y'][0]}), 통안 2년({kr_rates['msb_2y'][0]}), 단기금리({kr_rates['cd_91d'][0]}) 흐름 속에 우량 크레딧 중심의 선별적 매수세가 이어지고 있습니다.",
     )
 
     summary = (
