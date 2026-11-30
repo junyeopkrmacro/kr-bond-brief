@@ -4,6 +4,7 @@ import json
 import time
 import html as html_lib
 import urllib.parse
+import xml.etree.ElementTree as ET
 import requests
 import feedparser
 import openpyxl
@@ -71,37 +72,61 @@ def save_today_rates(curr_dict, path="prev_rates.json"):
         json.dump(curr_dict, f, ensure_ascii=False, indent=2)
 
 
-def fetch_cnbc_us_rates():
-    symbols = {
-        "us_2y": "US2Y", "us_3y": "US3Y", "us_5y": "US5Y", "us_10y": "US10Y", "us_30y": "US30Y",
-    }
+def fetch_us_treasury_official():
+    """미 재무부 공식 XML 수익률 곡선 피드 (GitHub Actions에서 100% 접속 보장)"""
     res = {}
+    ym = now.strftime("%Y%m")
+    url = (
+        "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+        f"pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month={ym}"
+    )
     try:
-        sym_str = "|".join(symbols.values())
-        u1 = "https://quote.cnbc.com/quote-html-webservice/"
-        url = (
-            f"{u1}restQuote/symbolType/symbol?symbols={sym_str}"
-            "&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
-        )
-        r = requests.get(url, timeout=10).json()
-        quotes = r.get("FormattedQuoteResult", {}).get("FormattedQuote", [])
-        rev = {v: k for k, v in symbols.items()}
-        for q in quotes:
-            sym = q.get("symbol", "")
-            if sym in rev:
-                last_s = str(q.get("last", "")).replace("%", "").strip()
-                chg_s = str(q.get("change", "")).replace("%", "").strip()
-                yld = float(last_s) if last_s and last_s != "-" else None
-                diff = round(float(chg_s) * 100, 1) if chg_s not in ("", "UNCH", "-") else 0.0
-                if yld is not None:
-                    res[rev[sym]] = (yld, diff)
-    except Exception:
-        pass
+        resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        root = ET.fromstring(resp.content)
+        entries = root.findall(".//{http://www.w3.org/2005/Atom}entry")
+        if not entries:
+            prev_ym = (now.replace(day=1) - timedelta(days=1)).strftime("%Y%m")
+            url2 = (
+                "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+                f"pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month={prev_ym}"
+            )
+            resp = requests.get(url2, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+            root = ET.fromstring(resp.content)
+            entries = root.findall(".//{http://www.w3.org/2005/Atom}entry")
+
+        tag_map = {
+            "BC_2YEAR": "us_2y",
+            "BC_3YEAR": "us_3y",
+            "BC_5YEAR": "us_5y",
+            "BC_10YEAR": "us_10y",
+            "BC_30YEAR": "us_30y",
+        }
+        rows = []
+        for ent in entries:
+            d_row = {}
+            for elem in ent.iter():
+                local = elem.tag.split("}")[-1]
+                if local in tag_map and elem.text:
+                    try:
+                        d_row[tag_map[local]] = float(elem.text.strip())
+                    except ValueError:
+                        pass
+            if d_row:
+                rows.append(d_row)
+
+        if rows:
+            latest = rows[-1]
+            prev = rows[-2] if len(rows) >= 2 else {}
+            for k, yld in latest.items():
+                diff_bp = round((yld - prev[k]) * 100, 1) if k in prev else 0.0
+                res[k] = (yld, diff_bp)
+    except Exception as e:
+        print("US Treasury XML err:", e, flush=True)
     return res
 
 
 def read_infomax_files():
-    print("1. Reading 채권시장종합.xlsx...", flush=True)
+    print("1. Reading 채권시장종합.xlsx & 6543...", flush=True)
     prev_rates = load_prev_rates()
     today_to_save = {}
     rates_raw = {}
@@ -147,7 +172,7 @@ def read_infomax_files():
                 us10_excel = (round(y_u, 3), round(d_u, 1) if d_u is not None else 0.0)
             break
 
-    # 6543 파일이 있으면 병행 읽기, 없으면 CNBC 실시간 테너 보완
+    # 6543__국가별_금리_및_spread.xlsx 읽기 (미국 2Y, 3Y, 5Y, 10Y, 30Y)
     us_from_6543 = {}
     if os.path.exists("6543__국가별_금리_및_spread.xlsx"):
         try:
@@ -155,21 +180,34 @@ def read_infomax_files():
             ws2 = wb2["Sheet1"]
             for code, r_idx in [("us_2y", 14), ("us_3y", 15), ("us_5y", 16), ("us_10y", 18), ("us_30y", 20)]:
                 y2 = to_float(ws2.cell(r_idx, 4).value)
+                # E열 또는 F열 대비가 있으면 우선 확인
+                d_cell = to_float(ws2.cell(r_idx, 5).value)
                 if y2 is not None:
-                    d2 = round((y2 - float(prev_rates[code])) * 100, 1) if code in prev_rates else None
+                    if d_cell is not None and abs(d_cell) < 50:
+                        d2 = round(d_cell, 1)
+                    elif code in prev_rates and prev_rates[code] is not None:
+                        d2 = round((y2 - float(prev_rates[code])) * 100, 1)
+                    else:
+                        d2 = None
                     us_from_6543[code] = (y2, d2)
-        except Exception:
-            pass
+        except Exception as e:
+            print("6543 read err:", e, flush=True)
 
-    cnbc_us = fetch_cnbc_us_rates()
+    ust_official = fetch_us_treasury_official()
+
     for code in ["us_2y", "us_3y", "us_5y", "us_10y", "us_30y"]:
-        if code == "us_10y" and us10_excel is not None:
-            yld, diff_bp = us10_excel
-        elif code in us_from_6543:
+        if code in us_from_6543:
             yld, d_6543 = us_from_6543[code]
-            diff_bp = d_6543 if d_6543 is not None else cnbc_us.get(code, (None, 0.0))[1]
-        elif code in cnbc_us:
-            yld, diff_bp = cnbc_us[code]
+            if d_6543 is not None:
+                diff_bp = d_6543
+            elif code == "us_10y" and us10_excel is not None:
+                diff_bp = us10_excel[1]
+            else:
+                diff_bp = ust_official.get(code, (None, 0.0))[1]
+        elif code == "us_10y" and us10_excel is not None:
+            yld, diff_bp = us10_excel
+        elif code in ust_official:
+            yld, diff_bp = ust_official[code]
         else:
             yld, diff_bp = None, 0.0
 
@@ -228,7 +266,7 @@ def read_infomax_files():
             f"<div class='spread-val'>{val_s}</div></div>"
         )
 
-    # 크레딧·단기자금 요약표 (국고채 표와 동일한 4열 균형 규격)
+    # 통안 1년·2년 삭제 -> 산금 1년 · 회사채 AA- · CD 91일 · CP 91일 (동일 4열 규격)
     oth_specs = [
         ("산금 1년", "kdb_1y", "산업금융채권 1년물"),
         ("회사채 AA-", "corp_aa", "무보증 회사채 (AA-)"),
