@@ -1,0 +1,41 @@
+name: Daily Bond Brief Generator
+
+on:
+  schedule:
+    # 매주 월~금 오전 08:00 KST (UTC 기준 전날 23:00 일~목)
+    - cron: '0 23 * * 0-4'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests feedparser google-generativeai
+
+      - name: Run brief generator script
+        env:
+          ECOS_API_KEY: ${{ secrets.ECOS_API_KEY }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          DATA_GO_API_KEY: ${{ secrets.DATA_GO_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python generate_brief.py
+
+      - name: Commit and push generated HTML
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add *.html
+          git commit -m "Auto-publish daily brief" || exit 0
+          git push
