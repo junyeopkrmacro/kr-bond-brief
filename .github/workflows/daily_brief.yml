@@ -1,11 +1,10 @@
 name: Daily Bond Brief Generator
 
 on:
-  schedule:
-    - cron: '0 23 * * 0-4'
   push:
     paths:
-      - 'KiDB민평표_*.xlsx'
+      - '4101__채권_종합.xlsx'
+      - '6543__국가별_금리_및_spread.xlsx'
   workflow_dispatch:
 
 permissions:
@@ -26,18 +25,15 @@ jobs:
       - name: Install dependencies
         run: pip install requests feedparser google-genai openpyxl
 
-      - name: Run brief generator script
+      - name: Generate HTML report
         env:
-          ECOS_API_KEY: ${{ secrets.ECOS_API_KEY }}
-          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
-          DATA_GO_API_KEY1: ${{ secrets.DATA_GO_API_KEY1 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python generate_brief.py
 
       - name: Commit and push generated HTML
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add *.html
-          git commit -m "Auto-publish daily brief" || exit 0
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add *.html prev_rates.json
+          git commit -m "Auto-update daily bond brief HTML" || exit 0
           git push
