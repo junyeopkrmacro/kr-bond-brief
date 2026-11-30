@@ -45,6 +45,19 @@
   .cal-table td.day { background: #222; color: #fff; width: 22%; font-weight: 700; }
   .cal-table td.events { text-align: center; padding: 10px 8px; line-height: 1.6; font-weight: 500; white-space: pre-line; }
 
+  /* 전일민평표 (KR투자증권 버전) */
+  .mp-sub-title { font-size: 13px; font-weight: 800; color: #1864ab; margin: 14px 0 6px; display: flex; justify-content: space-between; }
+  .mp-sub-title span { color: #666; font-weight: 500; font-size: 11.5px; }
+  .mp-table { width: 100%; border-collapse: collapse; font-size: 12px; text-align: center; }
+  .mp-table th { background: #1864ab; color: #fff; padding: 6px 3px; font-weight: 700; border: 1px solid #1864ab; }
+  .mp-table td { border: 1px solid #ddd; padding: 6px 3px; font-weight: 500; }
+  .mp-table td.name { text-align: left; padding-left: 6px; font-weight: 700; color: #111; }
+  .mp-table td.grp { background: #f1f3f5; font-weight: 800; color: #222; }
+  .spread-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 10px; }
+  .spread-card { border: 1px solid #222; padding: 6px 8px; text-align: center; background: #fafafa; }
+  .spread-label { font-size: 11px; color: #555; font-weight: 600; }
+  .spread-val { font-size: 13px; font-weight: 800; color: #111; margin-top: 2px; }
+
   .footer { text-align: center; margin-top: 36px; padding-top: 24px; border-top: 2px solid #111; }
   .footer-msg { font-size: 18px; font-weight: 700; margin-bottom: 14px; }
   .team-pill { display: inline-block; border: 1.5px solid #111; border-radius: 20px; padding: 5px 18px; font-size: 13px; font-weight: 700; margin-bottom: 16px; }
@@ -67,117 +80,4 @@
     <div class="sec-header">
       <div>
         <div class="in-brief">In Brief</div>
-        <div class="sec-title"><span class="highlight">오늘의 채권</span> 한눈에 보기</div>
-      </div>
-      <div class="badge">#채권시황</div>
-    </div>
-    <table>
-      <thead>
-        <tr>
-          <th style="width:18%">구분</th>
-          <th colspan="2">뉴욕 채권 🇺🇸</th>
-          <th colspan="2">한국 채권 🇰🇷</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td class="tenor">2년물</td>
-          <td class="{{us_2y_cls}}">{{us_2y_rate}}</td><td class="{{us_2y_cls}}">{{us_2y_chg}}</td>
-          <td class="{{kr_2y_cls}}">{{kr_2y_rate}}</td><td class="{{kr_2y_cls}}">{{kr_2y_chg}}</td>
-        </tr>
-        <tr>
-          <td class="tenor">3년물</td>
-          <td class="{{us_3y_cls}}">{{us_3y_rate}}</td><td class="{{us_3y_cls}}">{{us_3y_chg}}</td>
-          <td class="{{kr_3y_cls}}">{{kr_3y_rate}}</td><td class="{{kr_3y_cls}}">{{kr_3y_chg}}</td>
-        </tr>
-        <tr>
-          <td class="tenor">5년물</td>
-          <td class="{{us_5y_cls}}">{{us_5y_rate}}</td><td class="{{us_5y_cls}}">{{us_5y_chg}}</td>
-          <td class="{{kr_5y_cls}}">{{kr_5y_rate}}</td><td class="{{kr_5y_cls}}">{{kr_5y_chg}}</td>
-        </tr>
-        <tr>
-          <td class="tenor">10년물</td>
-          <td class="{{us_10y_cls}}">{{us_10y_rate}}</td><td class="{{us_10y_cls}}">{{us_10y_chg}}</td>
-          <td class="{{kr_10y_cls}}">{{kr_10y_rate}}</td><td class="{{kr_10y_cls}}">{{kr_10y_chg}}</td>
-        </tr>
-        <tr>
-          <td class="tenor">30년물</td>
-          <td class="{{us_30y_cls}}">{{us_30y_rate}}</td><td class="{{us_30y_cls}}">{{us_30y_chg}}</td>
-          <td class="{{kr_30y_cls}}">{{kr_30y_rate}}</td><td class="{{kr_30y_cls}}">{{kr_30y_chg}}</td>
-        </tr>
-      </tbody>
-    </table>
-    <table class="sub-table">
-      <tbody>
-        <tr><td class="tenor">통안 1년</td><td class="{{msb_1y_cls}}">{{msb_1y_rate}}</td><td class="{{msb_1y_cls}}">{{msb_1y_chg}}</td></tr>
-        <tr><td class="tenor">통안 2년</td><td class="{{msb_2y_cls}}">{{msb_2y_rate}}</td><td class="{{msb_2y_cls}}">{{msb_2y_chg}}</td></tr>
-        <tr><td class="tenor">CD 91일</td><td class="{{cd_91d_cls}}">{{cd_91d_rate}}</td><td class="{{cd_91d_cls}}">{{cd_91d_chg}}</td></tr>
-      </tbody>
-    </table>
-    <div class="source-note">• 한국은행 ECOS / 미 연준 FRED 최종호가 기준</div>
-  </div>
-
-  <div class="section">
-    <div class="sec-header">
-      <div>
-        <div class="in-brief">In Brief</div>
-        <div class="sec-title"><span class="highlight">채권 입찰</span></div>
-      </div>
-      <div class="badge">#입찰내역</div>
-    </div>
-    <div class="auction-date">■ {{auction_date}}</div>
-    <div class="auction-box">{{auction_body}}</div>
-  </div>
-
-  <div class="section">
-    <div class="sec-header">
-      <div>
-        <div class="in-brief">In Brief</div>
-        <div class="sec-title"><span class="highlight">주요 기사</span> View</div>
-      </div>
-      <div class="badge">#Today</div>
-    </div>
-    <div class="news-box">
-      <div class="news-item">
-        <div class="news-title">{{news_1_title}}</div>
-        <div class="news-body">{{news_1_body}}</div>
-      </div>
-      <div class="news-item">
-        <div class="news-title">{{news_2_title}}</div>
-        <div class="news-body">{{news_2_body}}</div>
-      </div>
-      <div class="news-item">
-        <div class="news-title">{{news_3_title}}</div>
-        <div class="news-body">{{news_3_body}}</div>
-      </div>
-      <div class="today-summary">{{today_summary}}</div>
-    </div>
-  </div>
-
-  <div class="section">
-    <div class="sec-header">
-      <div>
-        <div class="in-brief">In Brief</div>
-        <div class="sec-title"><span class="highlight">금주 채권</span> 캘린더</div>
-      </div>
-      <div class="badge">#캘린더</div>
-    </div>
-    <table class="cal-table">
-      <tbody>
-        <tr><td class="day">{{cal_day_1}}</td><td class="events">{{cal_event_1}}</td></tr>
-        <tr><td class="day">{{cal_day_2}}</td><td class="events">{{cal_event_2}}</td></tr>
-        <tr><td class="day">{{cal_day_3}}</td><td class="events">{{cal_event_3}}</td></tr>
-        <tr><td class="day">{{cal_day_4}}</td><td class="events">{{cal_event_4}}</td></tr>
-        <tr><td class="day">{{cal_day_5}}</td><td class="events">{{cal_event_5}}</td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <div class="footer">
-    <div class="footer-msg">오늘의 뉴스, 여기까지<br>내일도 간단하게 알려드릴게요!</div>
-    <div class="team-pill">@KR투자증권 매크로본부</div>
-    <div class="brand-logo"><span>KR</span>투자증권</div>
-  </div>
-</div>
-</body>
-</html>
+        <div class="
