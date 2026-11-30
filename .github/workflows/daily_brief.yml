@@ -2,7 +2,6 @@ name: Daily Bond Brief Generator
 
 on:
   schedule:
-    # 매주 월~금 오전 08:00 KST (UTC 기준 전날 23:00 일~목)
     - cron: '0 23 * * 0-4'
   push:
     paths:
@@ -31,7 +30,7 @@ jobs:
         env:
           ECOS_API_KEY: ${{ secrets.ECOS_API_KEY }}
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
-          DATA_GO_API_KEY: ${{ secrets.DATA_GO_API_KEY }}
+          DATA_GO_API_KEY1: ${{ secrets.DATA_GO_API_KEY1 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python generate_brief.py
 
